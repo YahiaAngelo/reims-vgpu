@@ -138,6 +138,10 @@ struct Data {
     made: Mutex<MadeOver>,
     /// What the host attached to it ([`attachment`]).
     attached: Attached,
+    /// Cached display-present GPU textures keyed by
+    /// `(device_id, recovery_gen, pixel_format, width, height)`.
+    /// Entries must not hold a strong reference to `LinuxSurface` so `retain_count` stays exact.
+    present_textures: PresentTextures,
     /// For a surface whose GPU writes never reach its memory, its count among the objects whose
     /// GPU writes may reach read-only memory ([`crate::gpu::writes::any_kept`]).
     _kept: Option<crate::gpu::writes::Keeping>,
@@ -217,6 +221,83 @@ impl MemoryHolder {
             .map(|(first, length)| crate::remap::UnmapHold::new(first, length));
         (Arc::clone(&self.memory), cores_unmap)
     }
+}
+
+/// Maximum cached display-present textures kept per surface.
+const MAX_PRESENT_TEXTURES: usize = 8;
+
+/// Key identifying a cached display-present texture:
+/// `(device_id, recovery_gen, pixel_format, width, height)`.
+type PresentTextureKey = (u64, u64, u64, u64, u64);
+
+/// Cached entry stored on [`LinuxSurface`].
+type PresentTextureEntry = (PresentTextureKey, Box<dyn Any + Send + Sync>);
+
+/// Cached display-present GPU textures on a [`LinuxSurface`], keyed by
+/// `(device_id, recovery_gen, pixel_format, width, height)`.
+#[derive(Default)]
+struct PresentTextures(Mutex<Vec<PresentTextureEntry>>);
+
+impl fmt::Debug for PresentTextures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.0.lock().len();
+        f.debug_tuple("PresentTextures").field(&count).finish()
+    }
+}
+
+/// Returns a cloned cached display-present texture of type `T` for `key` on `surface`, if present.
+pub(crate) fn cached_present_texture<T: Any + Send + Sync + Clone>(
+    surface: &LinuxSurface,
+    key: PresentTextureKey,
+) -> Option<T> {
+    let entries = surface.data().present_textures.0.lock();
+    entries
+        .iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, v)| v.downcast_ref::<T>().cloned())
+}
+
+/// Caches a display-present texture `value` for `key` on `surface` without retaining `surface`.
+/// Evicts any entries for the same `device_id` from an older `recovery_gen` so lost-device
+/// handles drop immediately (outside the surface lock).
+pub(crate) fn cache_present_texture<T: Any + Send + Sync>(
+    surface: &LinuxSurface,
+    key: PresentTextureKey,
+    value: T,
+) {
+    let mut evicted: Vec<Box<dyn Any + Send + Sync>> = Vec::new();
+    let mut pending: Option<T> = Some(value);
+    {
+        let mut entries = surface.data().present_textures.0.lock();
+        let (device_id, recovery_gen, _, _, _) = key;
+        if !entries
+            .iter()
+            .any(|(k, _)| k.0 == device_id && k.1 > recovery_gen)
+            && let Some(val) = pending.take()
+        {
+            let mut i = 0;
+            while i < entries.len() {
+                if entries[i].0.0 == device_id && entries[i].0.1 < recovery_gen {
+                    evicted.push(entries.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+            let boxed: Box<dyn Any + Send + Sync> = Box::new(val);
+            if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| *k == key) {
+                evicted.push(std::mem::replace(slot, boxed));
+            } else {
+                if entries.len() >= MAX_PRESENT_TEXTURES {
+                    evicted.push(entries.remove(0).1);
+                }
+                entries.push((key, boxed));
+            }
+        }
+    }
+    // Drop evicted or rejected entries outside `present_textures` so runtime and `metal_space`
+    // destructors never run under the surface lock.
+    drop(pending);
+    drop(evicted);
 }
 
 /// What the host attached to a surface ([`attachment`]): a value of one type, made at the first
@@ -660,6 +741,7 @@ impl IoSurfaces<VulkanPlatform> for LinuxSurfaces {
             }),
             made: Mutex::new(made),
             attached: Attached::default(),
+            present_textures: PresentTextures::default(),
             _kept: kept,
         }))
     }
@@ -707,6 +789,7 @@ impl IoSurfaces<VulkanPlatform> for LinuxSurfaces {
             }),
             made: Mutex::new(MadeOver::default()),
             attached: Attached::default(),
+            present_textures: PresentTextures::default(),
             _kept: None,
         }))
     }
@@ -785,6 +868,77 @@ mod tests {
     fn read(at: u64) -> u8 {
         // SAFETY: the tests' mapped memory.
         unsafe { std::ptr::with_exposed_provenance::<u8>(at.to_usize()).read_volatile() }
+    }
+
+    /// Cached display-present textures stay keyed on the surface without altering retain_count,
+    /// and drop automatically when the surface's last reference goes.
+    #[test]
+    fn present_texture_cache_preserves_retain_count_and_drops_with_surface() {
+        let s = LinuxSurfaces::new().create(&host_only()).unwrap();
+        assert_eq!(s.retain_count(), 1);
+        let key = (1, 0, 80, 16, 16);
+        assert!(cached_present_texture::<Arc<u32>>(&s, key).is_none());
+        let val = Arc::new(42u32);
+        let weak = Arc::downgrade(&val);
+        cache_present_texture(&s, key, Arc::clone(&val));
+        drop(val);
+        assert_eq!(s.retain_count(), 1);
+        let hit = cached_present_texture::<Arc<u32>>(&s, key).unwrap();
+        assert_eq!(*hit, 42);
+        drop(hit);
+        assert_eq!(weak.strong_count(), 1);
+        drop(s);
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    /// Caching a present texture under a newer `recovery_gen` for the same `device_id` misses the
+    /// old entry and immediately drops stale entries for that device while leaving other devices
+    /// untouched.
+    #[test]
+    fn present_texture_cache_evicts_older_recovery_generation() {
+        let s = LinuxSurfaces::new().create(&host_only()).unwrap();
+        let dev1_gen0_a = (1, 0, 80, 16, 16);
+        let dev1_gen0_b = (1, 0, 81, 16, 16);
+        let dev2_gen0 = (2, 0, 80, 16, 16);
+        let dev1_gen1 = (1, 1, 80, 16, 16);
+
+        let old_a = Arc::new(10u32);
+        let old_b = Arc::new(11u32);
+        let other_dev = Arc::new(20u32);
+        let weak_old_a = Arc::downgrade(&old_a);
+        let weak_old_b = Arc::downgrade(&old_b);
+        let weak_other = Arc::downgrade(&other_dev);
+
+        cache_present_texture(&s, dev1_gen0_a, old_a);
+        cache_present_texture(&s, dev1_gen0_b, old_b);
+        cache_present_texture(&s, dev2_gen0, other_dev);
+
+        assert!(cached_present_texture::<Arc<u32>>(&s, dev1_gen1).is_none());
+
+        let new_val = Arc::new(30u32);
+        let weak_new = Arc::downgrade(&new_val);
+        cache_present_texture(&s, dev1_gen1, new_val);
+
+        assert_eq!(weak_old_a.strong_count(), 0);
+        assert_eq!(weak_old_b.strong_count(), 0);
+        assert_eq!(weak_other.strong_count(), 1);
+        assert_eq!(weak_new.strong_count(), 1);
+        assert!(cached_present_texture::<Arc<u32>>(&s, dev1_gen0_a).is_none());
+        assert_eq!(
+            *cached_present_texture::<Arc<u32>>(&s, dev1_gen1).unwrap(),
+            30
+        );
+        assert_eq!(
+            *cached_present_texture::<Arc<u32>>(&s, dev2_gen0).unwrap(),
+            20
+        );
+
+        // A lagging insert from an older recovery generation does not replace or pollute gen 1.
+        let lagging = Arc::new(99u32);
+        let weak_lagging = Arc::downgrade(&lagging);
+        cache_present_texture(&s, dev1_gen0_a, lagging);
+        assert_eq!(weak_lagging.strong_count(), 0);
+        assert_eq!(weak_new.strong_count(), 1);
     }
 
     /// A surface of its own memory is one reference, answers the spec, and its memory is
