@@ -3202,6 +3202,7 @@ pub(crate) fn device_with_own_cache() -> (VulkanDevice, OwnCache) {
         raw,
         caps: OnceLock::new(),
         awake: Default::default(),
+        device_lost: std::sync::atomic::AtomicBool::new(false),
     });
     (device, cache)
 }

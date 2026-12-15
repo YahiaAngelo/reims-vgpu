@@ -730,7 +730,13 @@ impl HeapObject {
     /// `detachBacking`: detached from now on by the runtime, in no memory until a replace, for a
     /// heap made over address ranges ([`Backing::detach`]).
     pub(crate) fn detach(&self) {
-        self.backing.detach(|| self.raw.detach_backing());
+        self.backing.detach(|| {
+            self.raw.detach_backing().inspect_err(|e| {
+                if matches!(e, rt::Error::DeviceLost) {
+                    self.device.mark_device_lost("detachBacking");
+                }
+            })
+        });
     }
 }
 
@@ -1091,7 +1097,13 @@ impl Buffer<VulkanPlatform> for VulkanBuffer {
     fn detach_backing(&self) -> RaiseResult<()> {
         plain(|| match &self.heap {
             Some(heap) => heap.detach(),
-            None => self.backing.detach(|| self.raw.detach_backing()),
+            None => self.backing.detach(|| {
+                self.raw.detach_backing().inspect_err(|e| {
+                    if matches!(e, rt::Error::DeviceLost) {
+                        self.device.mark_device_lost("detachBacking");
+                    }
+                })
+            }),
         });
         Ok(())
     }

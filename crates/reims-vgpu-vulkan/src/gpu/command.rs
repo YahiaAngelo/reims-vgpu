@@ -1324,10 +1324,18 @@ fn command_buffer_error(e: rt::CommandBufferError, relayed: Option<String>) -> N
     }
 }
 
+/// Records a permanent device loss on `device` when `e` is `CommandBufferError::DeviceLost`.
+fn note_device_lost(device: &VulkanDevice, sel: &'static str, e: rt::CommandBufferError) {
+    if matches!(e, rt::CommandBufferError::DeviceLost) {
+        device.mark_device_lost(sel);
+    }
+}
+
 /// The `NSError` of `cb`, once it failed with one of Metal's failures ([`failure`],
 /// [`command_buffer_error`]).
-fn failure_error(cb: &rt::CommandBuffer) -> Option<NsErrorText> {
+fn failure_error(device: &VulkanDevice, cb: &rt::CommandBuffer) -> Option<NsErrorText> {
     let e = failure(cb)?;
+    note_device_lost(device, "error", e);
     Some(command_buffer_error(e, cb.error_description()))
 }
 
@@ -1410,8 +1418,11 @@ impl CommandBuffer<VulkanPlatform> for VulkanCommandBuffer {
     /// none of Metal's dies as the handler reads it, unless the isolated task whose code added
     /// the handler ended ([`completed_handler`]).
     fn add_completed_handler(&self, _on: OnFault, block: CompletedHandler) -> RaiseResult<()> {
-        let handler = completed_handler(block, TaskLife::current(), |cb| {
-            failure(cb);
+        let device = self.device.clone_ref();
+        let handler = completed_handler(block, TaskLife::current(), move |cb| {
+            if let Some(e) = failure(cb) {
+                note_device_lost(&device, "addCompletedHandler:", e);
+            }
         });
         send("addCompletedHandler:", Policy::Dies, || {
             self.raw.add_completed_handler(handler)
@@ -1446,8 +1457,11 @@ impl CommandBuffer<VulkanPlatform> for VulkanCommandBuffer {
         _on: OnFault,
         block: CompletedHandler,
     ) -> RaiseResult<()> {
-        let handler = completed_handler(block, TaskLife::current(), |cb| {
-            failure(cb);
+        let device = self.device.clone_ref();
+        let handler = completed_handler(block, TaskLife::current(), move |cb| {
+            if let Some(e) = failure(cb) {
+                note_device_lost(&device, "addCompletionSeenHandler", e);
+            }
         });
         send("addCompletionSeenHandler", Policy::Dies, || {
             self.raw.add_completion_seen_handler(handler)
@@ -1650,7 +1664,7 @@ impl CommandBuffer<VulkanPlatform> for VulkanCommandBuffer {
     }
 
     fn error(&self) -> Option<NsErrorText> {
-        plain(|| failure_error(&self.raw))
+        plain(|| failure_error(&self.device, &self.raw))
     }
 
     /// An encoder of the pass, nil where Metal answers nil (`encode_render::open`).
@@ -1699,7 +1713,9 @@ impl CommandBuffer<VulkanPlatform> for VulkanCommandBuffer {
     fn status(&self) -> CommandBufferStatus {
         let status = plain(|| {
             let status = self.raw.status();
-            failure(&self.raw);
+            if let Some(e) = failure(&self.raw) {
+                note_device_lost(&self.device, "status", e);
+            }
             status
         });
         CommandBufferStatus(status.raw())
@@ -1716,7 +1732,10 @@ impl CommandBuffer<VulkanPlatform> for VulkanCommandBuffer {
         match plain(|| self.raw.error()) {
             Some(rt::CommandBufferError::PipelineCreation(_)) => failed_pipeline(SEL, &self.raw),
             Some(rt::CommandBufferError::Refused) => refused_step(SEL, &self.raw),
-            Some(e) => answered(SEL, e, Some(&self.raw)),
+            Some(e) => {
+                note_device_lost(&self.device, SEL, e);
+                answered(SEL, e, Some(&self.raw));
+            }
             None => {}
         }
         Ok(())
