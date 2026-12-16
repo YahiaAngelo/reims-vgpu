@@ -97,6 +97,7 @@ impl Presenter for ScanoutPresenter {
                 Acquired::Image(frame) => frame,
                 Acquired::Retry => return Drawn::Retry,
                 Acquired::Failed => return Drawn::Ended,
+                Acquired::Lost => return Drawn::Lost,
             };
             let Some(texture) = self.swapchain.texture(frame) else {
                 return Drawn::Nothing;

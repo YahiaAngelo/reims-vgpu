@@ -182,6 +182,7 @@ impl Presenter for SwapchainPresenter {
                 Acquired::Image(frame) => frame,
                 Acquired::Retry => return Drawn::Retry,
                 Acquired::Failed => return Drawn::Ended,
+                Acquired::Lost => return Drawn::Lost,
             };
             let extent = self.swapchain.extent().unwrap_or(drawable);
             let region = fit(region, drawable, extent);

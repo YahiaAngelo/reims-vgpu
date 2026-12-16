@@ -24,6 +24,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
@@ -196,6 +197,34 @@ pub struct DeviceObject {
     caps: OnceLock<Arc<DeviceCaps>>,
     /// Its keeping awake while the guest draws ([`crate::awake`]).
     pub(crate) awake: crate::awake::Awake,
+    /// Whether the runtime or a swapchain call has observed `VK_ERROR_DEVICE_LOST` on this device
+    /// (sticky: the pinned runtime creates one logical device and does not recover it after a
+    /// loss).
+    device_lost: AtomicBool,
+}
+
+impl DeviceObject {
+    /// Whether `VK_ERROR_DEVICE_LOST` has already been observed on this device.
+    pub(crate) fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    /// Marks this device permanently lost and logs a one-shot diagnostic line naming the GPU and
+    /// the first call site that observed the loss.
+    pub(crate) fn mark_device_lost(&self, site: &str) {
+        if !self.device_lost.swap(true, Ordering::AcqRel) {
+            let props = self.raw.properties();
+            log::error!(
+                target: "reims_vgpu_vulkan::gpu::device",
+                "Vulkan device lost on {} ({:#06x}:{:#06x}): first observed at {site}; the \
+                 runtime does not recover a lost device, so window presentation stops and later \
+                 platform calls may abort",
+                props.name,
+                props.vendor_id,
+                props.device_id,
+            );
+        }
+    }
 }
 
 /// How many uncompleted command buffers a queue of `newCommandQueue` holds at most, as Metal's
@@ -336,6 +365,7 @@ pub fn adopt(raw: rt::Device) -> VulkanDevice {
         raw,
         registry_id: id,
         caps: OnceLock::new(),
+        device_lost: AtomicBool::new(false),
     });
     devices.push((id, made.clone_ref()));
     made
@@ -2509,6 +2539,7 @@ pub(crate) mod tests {
             raw,
             caps: OnceLock::new(),
             awake: Default::default(),
+            device_lost: AtomicBool::new(false),
         })
     }
 

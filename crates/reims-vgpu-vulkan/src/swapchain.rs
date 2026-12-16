@@ -313,8 +313,11 @@ pub enum Acquired {
     /// No image yet: the compositor has not given one back in time, or the swapchain was made
     /// again. The draw is tried again.
     Retry,
-    /// No image, nor will there be: the surface is lost, or the device.
+    /// No image, nor will there be: the surface is lost.
     Failed,
+    /// The runtime's Vulkan device is lost: no further Vulkan call is made on it, and the window
+    /// keeps the last frame it presented.
+    Lost,
 }
 
 /// An image a draw took, until it is presented or kept for the next draw.
@@ -370,7 +373,7 @@ struct Fences {
 impl Fences {
     /// A fence for a present: a free one, else a new one; none where the device makes none, and
     /// the present goes without.
-    fn take(&mut self, vk: &ash::Device) -> Option<vk::Fence> {
+    fn take(&mut self, vk: &ash::Device, device: &VulkanDevice) -> Option<vk::Fence> {
         if let Some(fence) = self.free.pop() {
             return Some(fence);
         }
@@ -378,6 +381,9 @@ impl Fences {
         match unsafe { vk.create_fence(&vk::FenceCreateInfo::default(), None) } {
             Ok(fence) => Some(fence),
             Err(e) => {
+                if e == vk::Result::ERROR_DEVICE_LOST {
+                    device.mark_device_lost("vkCreateFence");
+                }
                 log::warn!(target: "reims_vgpu_vulkan::swapchain", "vkCreateFence: {e}");
                 None
             }
@@ -397,6 +403,14 @@ impl Fences {
                 | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT,
             ) => self.pending.push_back((number, fence)),
             Err(_) => self.free.push(fence),
+        }
+    }
+
+    /// A fence taken for a present that was not queued: back among the free fences, which the
+    /// swapchain's end destroys (`all`).
+    fn unpresented(&mut self, fence: Option<vk::Fence>) {
+        if let Some(fence) = fence {
+            self.free.push(fence);
         }
     }
 
@@ -618,6 +632,12 @@ impl Swapchain {
         // swapchain holds; nothing here destroys them.
         let raw = unsafe { device.raw.raw() };
         let surface_api = khr::surface::Instance::new(raw.entry, raw.instance);
+        if device.is_device_lost() {
+            let _wsi = WSI.lock();
+            // SAFETY: the surface is this call's, and nothing was made of it.
+            unsafe { surface_api.destroy_surface(surface, None) };
+            return Err(Refused("the Vulkan device is lost".to_owned()));
+        }
         let (vk, physical) = (raw.device.clone(), raw.physical_device);
         let families = raw.queue_families.to_vec();
         let Some(swapchain_api) = SwapchainFns::load(&device.raw) else {
@@ -632,6 +652,9 @@ impl Swapchain {
         let present = match device.raw.new_command_queue_for_presenting() {
             Ok(present) => present,
             Err(e) => {
+                if matches!(e, rt::Error::DeviceLost) {
+                    device.mark_device_lost("new_command_queue_for_presenting");
+                }
                 let _wsi = WSI.lock();
                 // SAFETY: the surface is this call's, and nothing was made of it.
                 unsafe { surface_api.destroy_surface(surface, None) };
@@ -644,12 +667,18 @@ impl Swapchain {
             unsafe { surface_api.destroy_surface(surface, None) };
             reason
         };
+        let refused_vk = |what: &str, e: vk::Result| {
+            if e == vk::Result::ERROR_DEVICE_LOST {
+                device.mark_device_lost(what);
+            }
+            destroy(refused(what, e))
+        };
         // SAFETY: the closure only reads the family; it submits nothing.
         let family = unsafe { present.with_vk_queue(|_, family| family) };
         // SAFETY: `surface` and `physical` are live, of one instance.
         let presents =
             unsafe { surface_api.get_physical_device_surface_support(physical, family, surface) }
-                .map_err(|e| destroy(refused("vkGetPhysicalDeviceSurfaceSupportKHR", e)))?;
+                .map_err(|e| refused_vk("vkGetPhysicalDeviceSurfaceSupportKHR", e))?;
         if !presents {
             return Err(destroy(Refused(format!(
                 "queue family {family} does not present to the window's surface"
@@ -657,7 +686,7 @@ impl Swapchain {
         }
         // SAFETY: as above.
         let formats = unsafe { surface_api.get_physical_device_surface_formats(physical, surface) }
-            .map_err(|e| destroy(refused("vkGetPhysicalDeviceSurfaceFormatsKHR", e)))?;
+            .map_err(|e| refused_vk("vkGetPhysicalDeviceSurfaceFormatsKHR", e))?;
         if !formats
             .iter()
             .any(|f| f.format == FORMAT && f.color_space == COLOR_SPACE)
@@ -669,11 +698,11 @@ impl Swapchain {
         // SAFETY: as above.
         let modes =
             unsafe { surface_api.get_physical_device_surface_present_modes(physical, surface) }
-                .map_err(|e| destroy(refused("vkGetPhysicalDeviceSurfacePresentModesKHR", e)))?;
+                .map_err(|e| refused_vk("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?;
         let mode = present_mode(&modes);
         // SAFETY: a valid create info, on the runtime's live device.
         let fence = unsafe { vk.create_fence(&vk::FenceCreateInfo::default(), None) }
-            .map_err(|e| destroy(refused("vkCreateFence", e)))?;
+            .map_err(|e| refused_vk("vkCreateFence", e))?;
         drop(wsi);
         let fences =
             crate::os::present_fences(crate::platform::device_options()).then(Fences::default);
@@ -713,6 +742,9 @@ impl Swapchain {
         queue: &VulkanCommandQueue,
         make: impl FnOnce(vk::PFN_vkGetInstanceProcAddr, vk::Instance) -> Option<vk::SurfaceKHR>,
     ) -> Result<Swapchain, Refused> {
+        if queue.device.is_device_lost() {
+            return Err(Refused("the Vulkan device is lost".to_owned()));
+        }
         // SAFETY: the instance's handle and the loader's entry, read while the queue's device
         // lives.
         let raw = unsafe { queue.device.raw.raw() };
@@ -745,11 +777,26 @@ impl Swapchain {
         self.chain.as_ref().map(|c| c.extent)
     }
 
+    /// Whether the swapchain's runtime device is permanently lost.
+    fn device_lost(&self) -> bool {
+        self.device.is_device_lost()
+    }
+
+    /// Records a Vulkan error, marking the device lost on `VK_ERROR_DEVICE_LOST`.
+    fn note_vk(&self, what: &str, result: vk::Result) {
+        if result == vk::Result::ERROR_DEVICE_LOST {
+            self.device.mark_device_lost(what);
+        }
+    }
+
     /// The next image to draw a frame of `size` pixels into: the one kept from the last draw,
     /// else the next the compositor gives, waited for up to [`WAIT_NS`] ([`take_image`]), its
     /// fence waited for up to [`WAIT_NS`], else a retry (the module doc). Makes the swapchain
     /// first where there is none, where it is stale, or where its size is another.
     pub fn acquire(&mut self, size: (u64, u64)) -> Acquired {
+        if self.device_lost() {
+            return Acquired::Lost;
+        }
         if size.0 == 0 || size.1 == 0 {
             return Acquired::Retry;
         }
@@ -757,6 +804,7 @@ impl Swapchain {
         if self.stale || current != Some(size) {
             match self.remake(size) {
                 Ok(()) => self.refusing = false,
+                Err(_) if self.device_lost() => return Acquired::Lost,
                 Err(e) if self.lost => {
                     log::warn!(
                         target: "reims_vgpu_vulkan::swapchain",
@@ -820,6 +868,10 @@ impl Swapchain {
                 self.stale = true;
                 Acquired::Retry
             }
+            Err(vk::Result::ERROR_DEVICE_LOST) => {
+                self.note_vk("vkAcquireNextImageKHR", vk::Result::ERROR_DEVICE_LOST);
+                Acquired::Lost
+            }
             Err(e) => {
                 log::warn!(
                     target: "reims_vgpu_vulkan::swapchain",
@@ -837,8 +889,13 @@ impl Swapchain {
             Ok(()) => {
                 // SAFETY: the fence has signalled, and nothing else waits on it.
                 if let Err(e) = unsafe { self.vk.reset_fences(&[self.fence]) } {
+                    self.note_vk("vkResetFences", e);
                     log::warn!(target: "reims_vgpu_vulkan::swapchain", "vkResetFences: {e}");
-                    return Acquired::Failed;
+                    return if self.device_lost() {
+                        Acquired::Lost
+                    } else {
+                        Acquired::Failed
+                    };
                 }
                 self.pending = None;
                 self.held = Some(index);
@@ -851,8 +908,13 @@ impl Swapchain {
                 Acquired::Retry
             }
             Err(e) => {
+                self.note_vk("vkWaitForFences", e);
                 log::warn!(target: "reims_vgpu_vulkan::swapchain", "vkWaitForFences: {e}");
-                Acquired::Failed
+                if self.device_lost() {
+                    Acquired::Lost
+                } else {
+                    Acquired::Failed
+                }
             }
         }
     }
@@ -891,13 +953,24 @@ impl Swapchain {
     /// Encodes in `command_buffer` the signal of `frame`'s semaphore, after what it encoded:
     /// false where the runtime refuses it.
     pub fn encode_ready(&self, frame: Frame, command_buffer: &VulkanCommandBuffer) -> bool {
+        if self.device_lost() {
+            return false;
+        }
         let Some(image) = self.image(frame) else {
             return false;
         };
         // SAFETY: the semaphore is a binary semaphore of the command buffer's device, which
         // lives until the swapchain's end, after every frame's completion; its present consumes
         // the signal.
-        unsafe { command_buffer.raw.encode_signal_vk_semaphore(image.ready) }.is_ok()
+        match unsafe { command_buffer.raw.encode_signal_vk_semaphore(image.ready) } {
+            Ok(()) => true,
+            Err(e) => {
+                if matches!(e, rt::Error::DeviceLost) {
+                    self.device.mark_device_lost("Swapchain::encode_ready");
+                }
+                false
+            }
+        }
     }
 
     /// Presents `frame`, whose command buffer `command_buffer` has been committed with its
@@ -907,6 +980,9 @@ impl Swapchain {
     /// the scheduling alone.
     pub fn present(&mut self, frame: Frame, command_buffer: VulkanCommandBuffer) {
         self.held = None;
+        if self.device_lost() {
+            return;
+        }
         // The image's frame is waited for before its swapchain goes, presented or not.
         if let Some(image) = self.chain.as_mut().and_then(|c| {
             usize::try_from(frame.index)
@@ -916,6 +992,16 @@ impl Swapchain {
             image.last = Some(command_buffer.clone_ref());
         }
         if let Err(e) = command_buffer.raw.wait_until_scheduled() {
+            if matches!(e, rt::Error::DeviceLost)
+                || matches!(
+                    command_buffer.raw.error(),
+                    Some(rt::CommandBufferError::DeviceLost)
+                )
+            {
+                self.device
+                    .mark_device_lost("Swapchain::present/wait_until_scheduled");
+                return;
+            }
             // The image stays taken, its semaphore perhaps never signalled: the swapchain is
             // made again, which gives every image back.
             log::warn!(
@@ -923,6 +1009,13 @@ impl Swapchain {
                 "a window frame was not scheduled ({e:?}): the swapchain is made again"
             );
             self.stale = true;
+            return;
+        }
+        if matches!(
+            command_buffer.raw.error(),
+            Some(rt::CommandBufferError::DeviceLost)
+        ) {
+            self.device.mark_device_lost("Swapchain::present/error");
             return;
         }
         let Some(chain) = self.chain.as_mut() else {
@@ -937,7 +1030,22 @@ impl Swapchain {
         let waits = [image.ready];
         let chains = [chain.raw];
         let indices = [frame.index];
-        let fence = self.fences.as_mut().and_then(|f| f.take(&self.vk));
+        if self.device.is_device_lost() {
+            return;
+        }
+        let fence = self
+            .fences
+            .as_mut()
+            .and_then(|f| f.take(&self.vk, &self.device));
+        if self.device.is_device_lost() {
+            if let Some(fences) = self.fences.as_mut() {
+                fences.unpresented(fence);
+            } else if let Some(fence) = fence {
+                // No fence set owns it, so destroy it here rather than dropping the handle.
+                unsafe { self.vk.destroy_fence(fence, None) };
+            }
+            return;
+        }
         let fences = [fence.unwrap_or_default()];
         let mut fenced = vk::SwapchainPresentFenceInfoEXT::default().fences(&fences);
         let mut info = vk::PresentInfoKHR::default()
@@ -968,6 +1076,9 @@ impl Swapchain {
         match presented {
             Ok(suboptimal) => self.stale |= suboptimal,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.stale = true,
+            Err(vk::Result::ERROR_DEVICE_LOST) => {
+                self.note_vk("vkQueuePresentKHR", vk::Result::ERROR_DEVICE_LOST);
+            }
             Err(e) => {
                 log::warn!(target: "reims_vgpu_vulkan::swapchain", "vkQueuePresentKHR: {e}");
                 self.stale = true;
@@ -983,7 +1094,15 @@ impl Swapchain {
 
     /// Makes the swapchain again at `size` pixels, after the old one's frames (the module doc).
     fn remake(&mut self, size: (u64, u64)) -> Result<(), Refused> {
+        if self.device_lost() {
+            return Err(Refused("the Vulkan device is lost".to_owned()));
+        }
         let old = self.retire();
+        if self.device_lost() {
+            self.retired.extend(old);
+            self.collect();
+            return Err(Refused("the Vulkan device is lost".to_owned()));
+        }
         let made = self.make(
             size,
             old.as_ref().map_or(vk::SwapchainKHR::null(), |c| c.raw),
@@ -1000,11 +1119,30 @@ impl Swapchain {
     /// images' textures and semaphores stay until [`Swapchain::destroy`].
     fn retire(&mut self) -> Option<Chain> {
         let mut chain = self.chain.take()?;
+        if self.device_lost() {
+            for image in &mut chain.images {
+                image.last = None;
+            }
+            self.pending = None;
+            self.held = None;
+            return Some(chain);
+        }
         for image in &mut chain.images {
             if let Some(last) = image.last.take() {
                 // A frame that failed has completed too; what failed it is the display's.
-                let _ = last.raw.wait_until_completed();
+                let waited = last.raw.wait_until_completed();
+                if matches!(waited, Err(rt::Error::DeviceLost))
+                    || matches!(last.raw.error(), Some(rt::CommandBufferError::DeviceLost))
+                {
+                    self.device
+                        .mark_device_lost("Swapchain::retire/wait_until_completed");
+                }
             }
+        }
+        if self.device_lost() {
+            self.pending = None;
+            self.held = None;
+            return Some(chain);
         }
         if let Some(index) = self.settle_fence()
             && let Some(image) = usize::try_from(index)
@@ -1035,6 +1173,12 @@ impl Swapchain {
     /// kept, waits first for the oldest one's presents' fences, or where they do not tell it, for
     /// the presenting queue to idle (the module doc).
     fn collect(&mut self) {
+        if self.device_lost() {
+            for chain in std::mem::take(&mut self.retired) {
+                self.destroy(chain);
+            }
+            return;
+        }
         self.poll_fences();
         if self.retired.len() > RETIRED {
             let oldest = self.retired.first().map_or(0, Chain::last_present);
@@ -1065,6 +1209,10 @@ impl Swapchain {
     /// queues' work on it included), after which every present made is taken as complete (the
     /// module doc); `why` is logged.
     fn wait_idle(&mut self, why: &str) {
+        if self.device_lost() {
+            self.presents.idle();
+            return;
+        }
         log::debug!(
             target: "reims_vgpu_vulkan::swapchain",
             "waiting for the presenting queue to idle: {why}"
@@ -1075,6 +1223,7 @@ impl Swapchain {
                 .with_vk_queue(|q, _| self.vk.queue_wait_idle(q))
         };
         if let Err(e) = idle {
+            self.note_vk("vkQueueWaitIdle", e);
             log::warn!(target: "reims_vgpu_vulkan::swapchain", "vkQueueWaitIdle: {e}");
         }
         self.presents.idle();
@@ -1085,6 +1234,9 @@ impl Swapchain {
     /// Takes as complete the presents whose fences have signalled, the oldest first, as far as
     /// the first that has not ([`Presents::signalled`]); each such fence is reset and free again.
     fn poll_fences(&mut self) {
+        if self.device_lost() {
+            return;
+        }
         let Some(fences) = self.fences.as_mut() else {
             return;
         };
@@ -1094,6 +1246,9 @@ impl Swapchain {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => {
+                    if e == vk::Result::ERROR_DEVICE_LOST {
+                        self.device.mark_device_lost("vkGetFenceStatus");
+                    }
                     log::warn!(target: "reims_vgpu_vulkan::swapchain", "vkGetFenceStatus: {e}");
                     break;
                 }
@@ -1103,7 +1258,12 @@ impl Swapchain {
             match unsafe { self.vk.reset_fences(&[fence]) } {
                 Ok(()) => fences.free.push(fence),
                 // SAFETY: as above.
-                Err(_) => unsafe { self.vk.destroy_fence(fence, None) },
+                Err(e) => {
+                    if e == vk::Result::ERROR_DEVICE_LOST {
+                        self.device.mark_device_lost("vkResetFences");
+                    }
+                    unsafe { self.vk.destroy_fence(fence, None) };
+                }
             }
             self.presents.signalled(number);
         }
@@ -1114,6 +1274,9 @@ impl Swapchain {
     /// `last`, and so every one before it, is known complete then. False where the device has no
     /// present fences and it is not known.
     fn wait_fences(&mut self, last: u64) -> bool {
+        if self.device_lost() {
+            return true;
+        }
         let Some(fences) = &self.fences else {
             return self.presents.done(last);
         };
@@ -1123,10 +1286,12 @@ impl Swapchain {
             .collect();
         if !waited.is_empty() {
             // SAFETY: the fences are live, each chained into a present that was enqueued.
-            let _ = unsafe { self.vk.wait_for_fences(&waited, true, END_WAIT_NS) };
+            if let Err(e) = unsafe { self.vk.wait_for_fences(&waited, true, END_WAIT_NS) } {
+                self.note_vk("vkWaitForFences", e);
+            }
         }
         self.poll_fences();
-        self.presents.done(last)
+        self.device_lost() || self.presents.done(last)
     }
 
     /// Waits for an image still pending on the fence, up to [`END_WAIT_NS`], so the fence is
@@ -1134,8 +1299,17 @@ impl Swapchain {
     /// another made. The image's index where its fence signalled: it was taken.
     fn settle_fence(&mut self) -> Option<u32> {
         let index = self.pending.take()?;
+        if self.device_lost() {
+            return None;
+        }
         // SAFETY: the fence is live.
         let waited = unsafe { self.vk.wait_for_fences(&[self.fence], true, END_WAIT_NS) };
+        if let Err(e) = waited {
+            self.note_vk("vkWaitForFences", e);
+        }
+        if self.device_lost() {
+            return None;
+        }
         // SAFETY: the fence has signalled, or is left behind unused.
         let settled = waited.is_ok() && unsafe { self.vk.reset_fences(&[self.fence]) }.is_ok();
         if !settled {
@@ -1229,9 +1403,10 @@ impl Swapchain {
         })
     }
 
-    /// `what`'s refusal with `result`, which marks the surface lost where it says so.
+    /// `what`'s refusal with `result`, which marks the surface or device lost where it says so.
     fn refused_by(&mut self, what: &str, result: vk::Result) -> Refused {
         self.lost |= result == vk::Result::ERROR_SURFACE_LOST_KHR;
+        self.note_vk(what, result);
         refused(what, result)
     }
 
@@ -1244,8 +1419,11 @@ impl Swapchain {
         sharing: vk::SharingMode,
     ) -> Result<Vec<Image>, Refused> {
         // SAFETY: `swapchain` is live.
-        let raw_images = unsafe { self.swapchain_api.get_swapchain_images(swapchain) }
-            .map_err(|e| refused("vkGetSwapchainImagesKHR", e))?;
+        let raw_images =
+            unsafe { self.swapchain_api.get_swapchain_images(swapchain) }.map_err(|e| {
+                self.note_vk("vkGetSwapchainImagesKHR", e);
+                refused("vkGetSwapchainImagesKHR", e)
+            })?;
         let info = image_info(extent, usage, sharing, &self.families);
         let descriptor = image_descriptor(extent);
         let layouts = rt::VkImageLayouts::new(
@@ -1274,6 +1452,9 @@ impl Swapchain {
             } {
                 Ok(texture) => texture,
                 Err(e) => {
+                    if matches!(e, rt::Error::DeviceLost) {
+                        self.device.mark_device_lost("new_texture_with_vk_image");
+                    }
                     return Err(undo(
                         images,
                         Refused(format!("new_texture_with_vk_image: {e:?}")),
@@ -1286,7 +1467,10 @@ impl Swapchain {
                     .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
             } {
                 Ok(ready) => ready,
-                Err(e) => return Err(undo(images, refused("vkCreateSemaphore", e))),
+                Err(e) => {
+                    self.note_vk("vkCreateSemaphore", e);
+                    return Err(undo(images, refused("vkCreateSemaphore", e)));
+                }
             };
             images.push(Image {
                 raw,
@@ -1366,13 +1550,15 @@ impl Drop for Swapchain {
     fn drop(&mut self) {
         let last = self.retire();
         self.retired.extend(last);
-        // An image pending with no swapchain left: its fence is settled before it goes.
-        let _ = self.settle_fence();
-        let newest = self.retired.iter().map(Chain::last_present).max();
-        if let Some(newest) = newest
-            && !self.wait_fences(newest)
-        {
-            self.wait_idle("the window's end");
+        if !self.device_lost() {
+            // An image pending with no swapchain left: its fence is settled before it goes.
+            let _ = self.settle_fence();
+            let newest = self.retired.iter().map(Chain::last_present).max();
+            if let Some(newest) = newest
+                && !self.wait_fences(newest)
+            {
+                self.wait_idle("the window's end");
+            }
         }
         for chain in std::mem::take(&mut self.retired) {
             self.destroy(chain);
@@ -1473,6 +1659,19 @@ mod tests {
     /// The pixels of an extent, for comparing.
     fn pixels(extent: Option<vk::Extent2D>) -> Option<(u32, u32)> {
         extent.map(|e| (e.width, e.height))
+    }
+
+    /// A present stopped by device loss after taking its fence gives that fence back, so the
+    /// swapchain's end still destroys it.
+    #[test]
+    fn an_unpresented_present_fence_returns_to_the_free_set() {
+        let mut fences = Fences::default();
+        let fence = vk::Fence::null();
+        fences.unpresented(Some(fence));
+        assert_eq!(fences.free, vec![fence]);
+        assert_eq!(fences.all().collect::<Vec<_>>(), vec![fence]);
+        fences.unpresented(None);
+        assert_eq!(fences.free, vec![fence]);
     }
 
     /// MAILBOX where the surface offers it, else FIFO; never a mode that tears
