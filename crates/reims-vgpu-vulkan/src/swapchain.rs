@@ -406,6 +406,14 @@ impl Fences {
         }
     }
 
+    /// A fence taken for a present that was not queued: back among the free fences, which the
+    /// swapchain's end destroys (`all`).
+    fn unpresented(&mut self, fence: Option<vk::Fence>) {
+        if let Some(fence) = fence {
+            self.free.push(fence);
+        }
+    }
+
     /// Every fence, free or pending.
     fn all(&self) -> impl Iterator<Item = vk::Fence> + '_ {
         (self.free.iter().copied()).chain(self.pending.iter().map(|&(_, fence)| fence))
@@ -1022,11 +1030,20 @@ impl Swapchain {
         let waits = [image.ready];
         let chains = [chain.raw];
         let indices = [frame.index];
+        if self.device.is_device_lost() {
+            return;
+        }
         let fence = self
             .fences
             .as_mut()
             .and_then(|f| f.take(&self.vk, &self.device));
         if self.device.is_device_lost() {
+            if let Some(fences) = self.fences.as_mut() {
+                fences.unpresented(fence);
+            } else if let Some(fence) = fence {
+                // No fence set owns it, so destroy it here rather than dropping the handle.
+                unsafe { self.vk.destroy_fence(fence, None) };
+            }
             return;
         }
         let fences = [fence.unwrap_or_default()];
@@ -1642,6 +1659,19 @@ mod tests {
     /// The pixels of an extent, for comparing.
     fn pixels(extent: Option<vk::Extent2D>) -> Option<(u32, u32)> {
         extent.map(|e| (e.width, e.height))
+    }
+
+    /// A present stopped by device loss after taking its fence gives that fence back, so the
+    /// swapchain's end still destroys it.
+    #[test]
+    fn an_unpresented_present_fence_returns_to_the_free_set() {
+        let mut fences = Fences::default();
+        let fence = vk::Fence::null();
+        fences.unpresented(Some(fence));
+        assert_eq!(fences.free, vec![fence]);
+        assert_eq!(fences.all().collect::<Vec<_>>(), vec![fence]);
+        fences.unpresented(None);
+        assert_eq!(fences.free, vec![fence]);
     }
 
     /// MAILBOX where the surface offers it, else FIFO; never a mode that tears
