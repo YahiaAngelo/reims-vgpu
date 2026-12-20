@@ -3057,10 +3057,10 @@ pub(crate) mod tests {
     /// changes
     #[test]
     fn a_texture_buffer_past_its_buffers_length_is_made_as_metals() {
-        use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
-        use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
-        use crate::core::platform::compute::{ComputeCmd, ComputeEncoder as _};
-        use crate::core::platform::resource::{Buffer as _, Library as _, Texture as _};
+        use reims_vgpu_core::platform::blit::{BlitCmd, BlitEncoder as _};
+        use reims_vgpu_core::platform::command::{CommandBuffer as _, CommandQueue as _};
+        use reims_vgpu_core::platform::compute::{ComputeCmd, ComputeEncoder as _};
+        use reims_vgpu_core::platform::resource::{Buffer as _, Library as _, Texture as _};
 
         /// `rgbx.metal`'s library, whose `rgbx_read_buffer_float` writes thread `i`'s `read(i)`
         /// of a float texture buffer into element `i` of buffer 0, in a grid one row high.
@@ -3121,7 +3121,7 @@ pub(crate) mod tests {
         };
         let shared = |held: &[u8]| {
             let s = d
-                .new_buffer_of_length(OnFault::Die, held.len().to_u64(), 0)
+                .new_buffer_of_length(OnFault::Die, held.len() as u64, 0)
                 .unwrap()
                 .unwrap();
             // SAFETY: a Shared buffer of `held.len()` bytes, which no command uses yet.
@@ -3262,9 +3262,7 @@ pub(crate) mod tests {
 
         drop((t, b, big, state, f, lib));
         // SAFETY: allocated above with `layout`; the buffer over it and its import are gone.
-        crate::remap::free_unimported(memory, MEMORY.to_u64(), || unsafe {
-            dealloc(memory, layout)
-        });
+        unsafe { dealloc(memory, layout) };
     }
 
     /// What a 2D array texture over a no-copy buffer of 64 KiB of host memory shows on `P`, made
