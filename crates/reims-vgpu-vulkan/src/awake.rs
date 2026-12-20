@@ -322,7 +322,7 @@ impl Toucher {
             .new_command_queue()
             .map_err(|e| format!("no queue ({e:?})"))?;
         // SAFETY: the closure keeps no handle and calls nothing.
-        let family = unsafe { queue.with_vk_queue(|_, family| family) };
+        let family = unsafe { queue.with_vk_queue(|_, _, family| family) };
         // SAFETY: the handles are used while `device`, which this object holds, lives; the
         // objects made of them are this object's own, destroyed at its end.
         let handles = unsafe { device.raw() };
@@ -416,7 +416,7 @@ impl Toucher {
         // is unsignalled.
         let submitted = unsafe {
             self.queue
-                .with_vk_queue(|queue, _| vk_device.queue_submit(queue, &submit, fence))
+                .with_vk_queue(|_, queue, _| vk_device.queue_submit(queue, &submit, fence))
         };
         submitted.map_err(|e| format!("its submission was refused ({e})"))?;
         self.pending = true;

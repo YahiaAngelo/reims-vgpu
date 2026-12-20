@@ -415,6 +415,23 @@ fn gpu_core_count(name: &str, reported: Option<u32>, registry_id: u64) -> Option
     count
 }
 
+/// Metal's `minimumLinearTextureAlignmentForPixelFormat:` on an Apple GPU, the M3 Max's and the
+/// M4's, for every pixel format a buffer backs: a stand-in, the answer the guest saw on the
+/// runtime this platform built on before (metal2vulkan eac9da30c answered 16 on every device).
+pub(crate) const METAL_LINEAR_ALIGNMENT: u64 = 16;
+
+/// `minimumLinearTextureAlignmentForPixelFormat:` of `pf` as this platform answers it, a stand-in:
+/// [`METAL_LINEAR_ALIGNMENT`] for each format the runtime's query answers, and the runtime's
+/// refusal of the others (`Invalid`, `BufferTextureProblem::NotLinear`: a compressed, depth or
+/// stencil format, or one Metal describes none of, at which Metal's query asserts). The runtime's
+/// own answer, the device's (128 on NVIDIA's driver, 256 on RADV, since metal2vulkan's 2026-11-12
+/// runtimes), is not taken here, so the guest's answers stay those it laid its textures out by.
+pub(crate) fn linear_alignment(device: &rt::Device, pf: PixelFormat) -> Result<u64, rt::Error> {
+    device
+        .minimum_linear_texture_alignment_for_pixel_format(pf)
+        .map(|_| METAL_LINEAR_ALIGNMENT)
+}
+
 /// `heapBufferSizeAndAlignWithLength:options:` of (`length`, `options`).
 fn heap_buffer_size_and_align(
     device: &rt::Device,
@@ -475,7 +492,7 @@ pub fn read(device: &rt::Device, registry_id: u64, page_size: u64) -> Arc<Device
         min_linear_alignment_bgra8: send(
             "minimumLinearTextureAlignmentForPixelFormat:",
             Policy::Caught,
-            || props.minimum_linear_texture_alignment_for_pixel_format(PixelFormat::BGRA8Unorm),
+            || linear_alignment(device, PixelFormat::BGRA8Unorm),
         ),
     })
 }
@@ -577,11 +594,27 @@ mod tests {
             };
             let answer = private.count(property);
             assert_eq!(Some(ours), answer.value(), "{}", property.selector());
-            assert!(
-                ours <= answer.metal(),
-                "{}: past Metal's",
-                property.selector()
-            );
+            // A texture's row alignment, linear or an IOSurface's, is the device's images' (256 on
+            // RADV), past Metal's 16.
+            if matches!(
+                property,
+                C::DeviceLinearTextureAlignmentBytes
+                    | C::LinearTextureAlignmentBytes
+                    | C::IosurfaceTextureAlignmentBytes
+                    | C::IosurfaceReadOnlyTextureAlignmentBytes
+            ) {
+                assert!(
+                    ours >= answer.metal(),
+                    "{}: below Metal's",
+                    property.selector()
+                );
+            } else {
+                assert!(
+                    ours <= answer.metal(),
+                    "{}: past Metal's",
+                    property.selector()
+                );
+            }
         }
         assert_eq!(
             Some(caps.flags.supports_dynamic_attribute_stride),

@@ -746,7 +746,7 @@ impl Swapchain {
             reason
         };
         // SAFETY: the closure only reads the family; it submits nothing.
-        let family = unsafe { present.with_vk_queue(|_, family| family) };
+        let family = unsafe { present.with_vk_queue(|_, _, family| family) };
         // SAFETY: `surface` and `physical` are live, of one instance.
         let presents =
             unsafe { surface_api.get_physical_device_surface_support(physical, family, surface) }
@@ -1056,7 +1056,7 @@ impl Swapchain {
         // ([`crate::os::present_fences`]), and is unsignalled with nothing pending on it.
         let presented = unsafe {
             self.present
-                .with_vk_queue(|q, _| api.queue_present(q, &info))
+                .with_vk_queue(|_, q, _| api.queue_present(q, &info))
         };
         drop(wsi);
         image.last = Some(command_buffer);
@@ -1182,7 +1182,7 @@ impl Swapchain {
         // SAFETY: the wait submits nothing; the queue is the swapchain's presenting queue.
         let idle = unsafe {
             self.present
-                .with_vk_queue(|q, _| self.vk.queue_wait_idle(q))
+                .with_vk_queue(|_, q, _| self.vk.queue_wait_idle(q))
         };
         if let Err(e) = idle {
             log::warn!(target: "reims_vgpu_vulkan::swapchain", "vkQueueWaitIdle: {e}");

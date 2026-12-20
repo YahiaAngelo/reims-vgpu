@@ -352,11 +352,7 @@ mod tests {
         let at = start.addr().to_u64();
         let counts = || {
             let c = device.raw.work_counts();
-            (
-                c.host_ram_chunks_imported,
-                c.chunk_bound_buffers_made,
-                c.run_bound_buffers_made,
-            )
+            (c.host_ram_chunks_imported, c.chunk_bound_buffers_made)
         };
         let before = counts();
         let lease = lease_guest_memory(
@@ -394,10 +390,10 @@ mod tests {
         let a = over(MIB, 2 * PAGE);
         let b = over(3 * MIB, PAGE);
         let now = counts();
-        let made = (now.0 - before.0, now.1 - before.1, now.2 - before.2);
+        let made = (now.0 - before.0, now.1 - before.1);
         match imports_need_files() {
-            true => assert_eq!(made, (1, 2, 0), "bound in one chunk"),
-            false => assert_eq!(made, (0, 0, 0), "no RAM handed"),
+            true => assert_eq!(made, (1, 2), "bound in one chunk"),
+            false => assert_eq!(made, (0, 0), "no RAM handed"),
         }
         let q = device.new_command_queue().unwrap();
         let cb = q.command_buffer(OnFault::Die).unwrap().unwrap();
@@ -1080,7 +1076,7 @@ mod tests {
                     chunk.length.to_usize(),
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_SHARED,
-                    chunk.fd.as_raw_fd(),
+                    chunk.file.as_raw_fd(),
                     0,
                 );
                 assert_ne!(mapped, libc::MAP_FAILED);

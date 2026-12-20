@@ -169,12 +169,13 @@ fn files_by_pointer(dev: &Device) -> bool {
 /// waited for here up to 10 s; unanswered, it reads as not following.
 fn unmeasured(dev: &Device, path: Path) -> Option<&'static str> {
     let _ = dev.raw.settle_submit_checks(Duration::from_secs(10));
-    let follows = dev.raw.pointer_imports_follow_their_address();
+    let releases = dev.raw.releases_idle_pointer_imports();
     match path {
         Path::DmaBuf => None,
-        Path::Pointer if follows => {
-            Some("the device's check finds its pointer imports follow their address")
-        }
+        Path::Pointer if releases => Some(
+            "the device releases an idle pointer import and imports the pages again at the \
+             buffer's next use",
+        ),
         Path::Pointer if !files_by_pointer(dev) => Some(
             "the device refuses a file's pages by their pointer, and fails its later submissions \
              where a file's pages lie under a pointer import",

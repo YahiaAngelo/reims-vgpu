@@ -414,7 +414,7 @@ pub(crate) fn device_options() -> &'static rt::DeviceOptions {
 /// exact forms ([`exact_policy`]). The rest of Metal's values the runtime answers with the
 /// device's own arithmetic, sampling and conversions, each difference a precision note it
 /// records, with no exact form to name.
-pub const EXACT_FORMS: [&str; 8] = [
+pub const EXACT_FORMS: [&str; 13] = [
     "batch_order",
     "host_page_textures",
     "half_chains",
@@ -423,6 +423,11 @@ pub const EXACT_FORMS: [&str; 8] = [
     "extended_range_blits",
     "queue_sharing",
     "dont_care_colors",
+    "unstored_dont_care_loads",
+    "vertex_reach",
+    "heap_answers",
+    "rate_map_regions",
+    "managed_copy_in",
 ];
 
 /// The name `REIMS_VGPU_EXACT` takes for the runtime's `DevicePolicy::exact_answers()`: every
@@ -459,12 +464,15 @@ pub const EXACT_ALL: &str = "all";
 fn exact_policy(exact: Option<&str>) -> metal2vulkan::device::DevicePolicy {
     use metal2vulkan::device::{
         BatchOrderPolicy, CompletionPolicy, DevicePolicy, DontCareColorPolicy,
-        ExtendedRangeBlitPolicy, HalfChainPolicy, HeapCompressionPolicy, HostPageTexturePolicy,
-        PipelineWaitPolicy, QueueSharingPolicy, WideLinePolicy,
+        ExtendedRangeBlitPolicy, HalfChainPolicy, HeapAnswerPolicy, HeapCompressionPolicy,
+        HostPageTexturePolicy,
+        ManagedCopyInPolicy, PipelineWaitPolicy, QueueSharingPolicy, RateMapRegionPolicy,
+        UnstoredDontCarePolicy, VertexReachPolicy, WideLinePolicy, YCbCrInPlacePolicy,
     };
     let mut policy = DevicePolicy::default();
     policy.completion = CompletionPolicy::Exact;
     policy.heap_compression = HeapCompressionPolicy::Uncompressed;
+    policy.ycbcr_in_place_reads = YCbCrInPlacePolicy::Exact;
     for name in (exact.unwrap_or_default().split(',').map(str::trim)).filter(|n| !n.is_empty()) {
         match name {
             EXACT_ALL => policy = policy.exact_answers(),
@@ -478,6 +486,13 @@ fn exact_policy(exact: Option<&str>) -> metal2vulkan::device::DevicePolicy {
             }
             "queue_sharing" => policy.queue_sharing = QueueSharingPolicy::PerQueue,
             "dont_care_colors" => policy.dont_care_colors = DontCareColorPolicy::Kept,
+            "unstored_dont_care_loads" => {
+                policy.unstored_dont_care_loads = UnstoredDontCarePolicy::Cleared;
+            }
+            "vertex_reach" => policy.vertex_reach = VertexReachPolicy::Exact,
+            "heap_answers" => policy.heap_answers = HeapAnswerPolicy::Metal,
+            "rate_map_regions" => policy.rate_map_regions = RateMapRegionPolicy::Exact,
+            "managed_copy_in" => policy.managed_copy_in = ManagedCopyInPolicy::AtCommit,
             other => {
                 let line = format!(
                     "reims-vgpu: REIMS_VGPU_EXACT names {other:?}, none of {EXACT_ALL}, {}: \
@@ -780,15 +795,19 @@ pub(crate) mod tests {
     fn reims_vgpu_exact_names_the_policys_exact_forms() {
         use metal2vulkan::device::{
             BatchOrderPolicy, CompletionPolicy, DevicePolicy, DontCareColorPolicy,
-            ExtendedRangeBlitPolicy, HalfChainPolicy, HeapCompressionPolicy, HostPageTexturePolicy,
-            PipelineWaitPolicy, QueueSharingPolicy, WideLinePolicy,
+            ExtendedRangeBlitPolicy, HalfChainPolicy, HeapAnswerPolicy, HeapCompressionPolicy,
+            HostPageTexturePolicy, ManagedCopyInPolicy, PipelineWaitPolicy, QueueSharingPolicy,
+            RateMapRegionPolicy, UnstoredDontCarePolicy, VertexReachPolicy, WideLinePolicy,
+            YCbCrInPlacePolicy,
         };
         let runtimes = DevicePolicy::default();
         assert_eq!(runtimes.completion, CompletionPolicy::Grouped);
         assert_eq!(runtimes.heap_compression, HeapCompressionPolicy::Compressed);
+        assert_eq!(runtimes.ycbcr_in_place_reads, YCbCrInPlacePolicy::Model);
         let mut fast = runtimes;
         fast.completion = CompletionPolicy::Exact;
         fast.heap_compression = HeapCompressionPolicy::Uncompressed;
+        fast.ycbcr_in_place_reads = YCbCrInPlacePolicy::Exact;
         assert_eq!(fast.batch_order, BatchOrderPolicy::Ends);
         assert_eq!(fast.host_page_textures, HostPageTexturePolicy::InPlace);
         assert_eq!(fast.half_chains, HalfChainPolicy::AtExits);
@@ -797,6 +816,13 @@ pub(crate) mod tests {
         assert_eq!(fast.extended_range_blits, ExtendedRangeBlitPolicy::Kept);
         assert_eq!(fast.queue_sharing, QueueSharingPolicy::Adaptive);
         assert_eq!(fast.dont_care_colors, DontCareColorPolicy::Driver);
+        assert_eq!(
+            fast.unstored_dont_care_loads,
+            UnstoredDontCarePolicy::Driver
+        );
+        assert_eq!(fast.vertex_reach, VertexReachPolicy::Bounded);
+        assert_eq!(fast.rate_map_regions, RateMapRegionPolicy::FanOut);
+        assert_eq!(fast.managed_copy_in, ManagedCopyInPolicy::AtSubmission);
         for unchanged in [
             None,
             Some(""),
@@ -805,13 +831,14 @@ pub(crate) mod tests {
             Some("padded_reads"),
             Some("completion"),
             Some("heap_compression"),
+            Some("ycbcr_in_place_reads"),
             Some("sampling"),
         ] {
             assert_eq!(exact_policy(unchanged), fast, "{unchanged:?}");
         }
         let one = |name| exact_policy(Some(name));
         type Set = fn(&mut DevicePolicy);
-        let alone: [(&str, Set); 8] = [
+        let alone: [(&str, Set); 13] = [
             ("batch_order", |p| p.batch_order = BatchOrderPolicy::Exact),
             ("host_page_textures", |p| {
                 p.host_page_textures = HostPageTexturePolicy::Shadow;
@@ -832,6 +859,19 @@ pub(crate) mod tests {
             ("dont_care_colors", |p| {
                 p.dont_care_colors = DontCareColorPolicy::Kept;
             }),
+            ("unstored_dont_care_loads", |p| {
+                p.unstored_dont_care_loads = UnstoredDontCarePolicy::Cleared;
+            }),
+            ("vertex_reach", |p| {
+                p.vertex_reach = VertexReachPolicy::Exact;
+            }),
+            ("heap_answers", |p| p.heap_answers = HeapAnswerPolicy::Metal),
+            ("rate_map_regions", |p| {
+                p.rate_map_regions = RateMapRegionPolicy::Exact;
+            }),
+            ("managed_copy_in", |p| {
+                p.managed_copy_in = ManagedCopyInPolicy::AtCommit;
+            }),
         ];
         assert_eq!(alone.map(|(name, _)| name), EXACT_FORMS);
         let mut every = fast;
@@ -843,11 +883,16 @@ pub(crate) mod tests {
             set(&mut every);
         }
         let named = " half_chains,wide_lines,pipeline_waits,host_page_textures , batch_order,\
-                     queue_sharing,extended_range_blits,dont_care_colors";
+                     queue_sharing,extended_range_blits,dont_care_colors,unstored_dont_care_loads,\
+                     vertex_reach,heap_answers,rate_map_regions,managed_copy_in";
         assert_eq!(exact_policy(Some(named)), every);
         assert_eq!(exact_policy(Some(&EXACT_FORMS.join(","))), every);
+        // vphone-linux: a heap's colour texture is uncompressed whatever the list names.
+        assert_eq!(every.heap_compression, HeapCompressionPolicy::Uncompressed);
         assert_eq!(one(EXACT_ALL), fast.exact_answers());
-        assert_eq!(fast.exact_answers(), every);
+        let mut all = every;
+        all.heap_compression = HeapCompressionPolicy::Uncompressed;
+        assert_eq!(fast.exact_answers(), all);
     }
 
     /// Obj: clone_ref() is another reference to the same object, and the last drop releases it

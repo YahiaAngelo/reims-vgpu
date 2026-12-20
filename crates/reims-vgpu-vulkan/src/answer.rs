@@ -937,16 +937,6 @@ pub fn created_or_decided<T>(
 ///   the hardware forces it, so a native device does not relay it. Announced once per device
 ///   whatever `announce_each` asks, on the runtime's scheduler thread, outside every call here: it
 ///   would die where it is announced;
-/// - `DrawDroppedStillMaking` and `DispatchDroppedStillMaking`: under the runtime's
-///   `PipelineWaitPolicy::Bounded`, its default, a draw, compute dispatch or tile dispatch whose
-///   `VkPipeline` the driver was still making 4.5 s after its command buffer's commit ran nothing,
-///   the command buffer running on, where Metal's draw renders and its dispatch writes: a cold
-///   compile (seconds on MoltenVK with a cold Metal compiler service) then costs that command's
-///   work, not a stall past the guest's 10 s check of its FIFO. A strict process takes
-///   `PipelineWaitPolicy::Exact` ([`crate::platform`]'s device options), which waits until the
-///   pipeline is made, so a strict run, this crate's tests among them, never dies of a slow
-///   compile. Announced where the command is recorded: in the commit, or the command buffer's
-///   host step;
 /// - `DrawDroppedUnmade`: a draw whose `VkPipeline` the driver failed to make after the draw
 ///   returned ran nothing, the command buffer running on, where Metal's draw renders, and Metal
 ///   fails the state's creation instead. Announced where the draw is recorded: in the commit, or
@@ -1303,7 +1293,7 @@ pub fn created_or_decided<T>(
 /// is placed; a kind whose answer the runtime states is Metal's (`rt::Exactness::Exact`: a
 /// performance or validity kind) or one of Metal's where Metal's own is not one value
 /// (`rt::Exactness::OneOfMetals`) is placed by that statement.
-pub const DIES: [rt::Degradation; 140] = [
+pub const DIES: [rt::Degradation; 148] = [
     rt::Degradation::ReleasedCommandState,
     rt::Degradation::TwoPlaneTextureCopy,
     rt::Degradation::TwoPlaneBufferBlit,
@@ -1346,7 +1336,6 @@ pub const DIES: [rt::Degradation; 140] = [
     rt::Degradation::AttachmentReadInPlace,
     rt::Degradation::HeapDepthStencilApart,
     rt::Degradation::HeapTextureHidesAliasedWrites,
-    rt::Degradation::HeapTextureCompressed,
     rt::Degradation::UnlistedArgumentSampler,
     rt::Degradation::UnreadableHandleTexture,
     rt::Degradation::UnnamedTextureUnviewable,
@@ -1390,8 +1379,6 @@ pub const DIES: [rt::Degradation; 140] = [
     rt::Degradation::HeapTextureLargerThanMetal,
     rt::Degradation::HostDeallocatorDelayed,
     rt::Degradation::GroupedCompletion,
-    rt::Degradation::DrawDroppedStillMaking,
-    rt::Degradation::DispatchDroppedStillMaking,
     rt::Degradation::DrawDroppedUnmade,
     rt::Degradation::VisibilityCountPerColor,
     rt::Degradation::ColorAttachmentGroups,
@@ -1444,6 +1431,17 @@ pub const DIES: [rt::Degradation; 140] = [
     rt::Degradation::CopiedHostPages,
     rt::Degradation::CoverageReadsRoundedAlpha,
     rt::Degradation::UnmeasuredFetchBlend,
+    rt::Degradation::CappedLodBias,
+    rt::Degradation::ExtrapolatedInterpolation,
+    rt::Degradation::HeapOnePlaneLayout,
+    rt::Degradation::InterlockedBufferOrder,
+    rt::Degradation::NativeFloat8,
+    rt::Degradation::NativeLogicOperation,
+    rt::Degradation::SurfaceTexelsApart,
+    rt::Degradation::SurfaceTexelsTail,
+    rt::Degradation::TrianglePointSize,
+    rt::Degradation::UnorderedFetchWithinDraw,
+    rt::Degradation::VisibilityPastEarlyMask,
 ];
 
 /// The degradations a creator here learns of, announced at every occurrence too, which do not
@@ -2884,7 +2882,7 @@ mod tests {
         //   writes 1, the AMD Radeon Pro 5300M and the Intel UHD Graphics 630 the samples that
         //   passed, as the runtime records), so no one nonzero value is Metal's; 0 where none
         //   passed, as Metal's.
-        const PRECISION: [D; 12] = [
+        const PRECISION: [D; 15] = [
             D::UncalibratedGpuTimes,
             D::UntimedCommandBuffer,
             D::GpuTimesFromHost,
@@ -2897,6 +2895,9 @@ mod tests {
             D::DeviceFilteredMipmaps,
             D::FloatTininessAfterRounding,
             D::DeviceBooleanVisibility,
+            D::DontCareUnstoredLoad,
+            D::HeapTextureCompressed,
+            D::VertexFetchMayWrap,
         ];
         // A pipeline stage's precision notes, each arithmetic, filtering or ordering of the device
         // that its documentation says can differ from Metal's: relayed, but those [`DIES`] and
@@ -3038,7 +3039,6 @@ mod tests {
             D::AnisotropicFilter,
             D::TessellationWinding,
             D::TessellationFactorEdgeCases,
-            D::HeapTextureCompressed,
             D::SnormMinimumKept,
             D::SharedExponentKept,
             D::GroupedCompletion,
@@ -3590,7 +3590,9 @@ mod tests {
             ),
             (
                 "newDepthStencilStateWithDescriptor:",
-                Error::NotImplemented(RuntimeGap::IndirectRenderCommands),
+                Error::NotImplemented(RuntimeGap::IndirectRenderCommands(
+                    metal2vulkan_runtime::IndirectRule::CommandRenderStates,
+                )),
             ),
             (
                 "newTextureWithDescriptor:",

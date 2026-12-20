@@ -174,7 +174,7 @@ impl LentQueue for RuntimeQueue {
         // SAFETY: `submit` submits once, keeps nothing and waits for nothing on the host (the
         // trait's word): it makes no call into the runtime, and its submission waits for
         // nothing.
-        unsafe { self.queue.with_vk_queue(|queue, _| submit(queue)) }
+        unsafe { self.queue.with_vk_queue(|_, queue, _| submit(queue)) }
     }
 }
 
@@ -224,7 +224,7 @@ impl DeviceVideo {
             .then(|| match raw.new_command_queue() {
                 Ok(queue) => {
                     // SAFETY: the closure only reads the family; it submits nothing.
-                    let family = unsafe { queue.with_vk_queue(|_, family| family) };
+                    let family = unsafe { queue.with_vk_queue(|_, _, family| family) };
                     Some(RuntimeQueue { queue, family })
                 }
                 Err(error) => {

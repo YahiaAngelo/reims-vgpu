@@ -1337,9 +1337,7 @@ mod tests {
                               sourceSize:toTexture:destinationSlice:destinationLevel:\
                               destinationOrigin:";
         let d = dev();
-        let keeps = (d.raw.enabled().extensions).contains(&VkExtension::ExtDepthRangeUnrestricted)
-            || (d.raw.properties().driver_facts)
-                .contains(&rt::DriverFact::DepthImageKeepsValuesOutsideUnitRange);
+        let keeps = (d.raw.enabled().extensions).contains(&VkExtension::ExtDepthRangeUnrestricted);
         let desc = crate::platform::tests::platform().texture_descriptor(
             &reims_vgpu_core::platform::values::TextureDesc {
                 pixel_format: 260,
