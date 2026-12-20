@@ -195,6 +195,13 @@ impl GpuDevice<FakePlatform> for Fk<kind::Device> {
         self.world().copies_guest_ram()
     }
 
+    /// Unlogged, as the world answers it: [`World::recover`].
+    ///
+    /// [`World::recover`]: crate::testkit::objects::World::recover
+    fn recoveries(&self) -> u64 {
+        self.world().recoveries()
+    }
+
     fn deserialize_compute_pipeline_descriptor(
         &self,
         hold: Hold<'_>,
