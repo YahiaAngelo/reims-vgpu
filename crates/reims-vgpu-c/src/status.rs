@@ -75,8 +75,9 @@ pub const RVG_ERR_GPU: u32 = 15;
 /// A frame committed twice, or waited on before its commit.
 pub const RVG_ERR_FRAME_STATE: u32 = 16;
 
-/// The host refused the memory, a pipe or a thread the call needs: the graphics device's region
-/// or its threads (rvg_graphics_device_create).
+/// The host refused the memory, a pipe, a thread or the GPU device the call needs: the graphics
+/// device's region, its threads, or its GPU device, where the host has none the library can use
+/// or its driver refused it (rvg_graphics_device_create).
 pub const RVG_ERR_HOST_RESOURCES: u32 = 17;
 
 /// The status of a Rust API error.
@@ -121,7 +122,7 @@ const MESSAGES: [&std::ffi::CStr; 18] = [
     c"resume state refused",
     c"GPU error",
     c"frame committed twice or waited on before its commit",
-    c"the host refused memory, a pipe or a thread",
+    c"the host refused memory, a pipe, a thread or a GPU device",
 ];
 
 /// A static, NUL-terminated description of `status`; "unknown status" for a value this
@@ -159,7 +160,7 @@ mod tests {
         assert_eq!(message(RVG_ERR_FRAME_STATE), MESSAGES[16].to_str().unwrap());
         assert_eq!(
             message(RVG_ERR_HOST_RESOURCES),
-            "the host refused memory, a pipe or a thread"
+            "the host refused memory, a pipe, a thread or a GPU device"
         );
         assert_eq!(message(18), "unknown status");
         assert_eq!(message(u32::MAX), "unknown status");

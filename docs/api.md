@@ -95,7 +95,7 @@ Functions that can fail return `RvgStatus` (a `uint32_t`). `rvg_status_message` 
 | 14 | `RVG_ERR_RESUME` | `will_resume` refused the state |
 | 15 | `RVG_ERR_GPU` | the frame's GPU work ended with an error |
 | 16 | `RVG_ERR_FRAME_STATE` | a frame committed twice, or waited on before its commit |
-| 17 | `RVG_ERR_HOST_RESOURCES` | the host refused a graphics device's region (its memory), a pipe or a thread |
+| 17 | `RVG_ERR_HOST_RESOURCES` | the host refused a graphics device's region (its memory), a pipe, a thread or its GPU device (none the library can use, or one its driver refused) |
 
 Each create checks in this order, which is core's:
 

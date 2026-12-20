@@ -39,8 +39,9 @@ pub enum Error {
     Gpu,
     /// A frame committed twice, or waited on before its commit.
     FrameState,
-    /// The host refused the memory, a pipe or a thread a device needs: the graphics device's
-    /// region, or its threads.
+    /// The host refused the memory, a pipe, a thread or the GPU device a device needs: the
+    /// graphics device's region, its threads, or its GPU device (the host has none the platform
+    /// can use, or its driver refused it).
     HostResources,
 }
 
@@ -62,7 +63,7 @@ impl std::fmt::Display for Error {
             Error::Resume(_) => "the resume state was refused",
             Error::Gpu => "the frame's GPU work failed",
             Error::FrameState => "the frame is not in a state for this call",
-            Error::HostResources => "the host refused memory, a pipe or a thread",
+            Error::HostResources => "the host refused memory, a pipe, a thread or a GPU device",
         })
     }
 }
