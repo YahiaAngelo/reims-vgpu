@@ -1111,13 +1111,18 @@ struct Gpu {
     checked: bool,
 }
 
-/// The step kernel's pipeline of each device, by registry ID: made once.
-static PIPELINES: Mutex<Vec<(u64, rt::ComputePipelineState)>> = Mutex::new(Vec::new());
+/// The step kernel's pipeline of each device, by registry ID, with the process's device
+/// recoveries when it was made ([`crate::answer::recoveries`]): made once, and made again after a
+/// recovery, whose new `VkDevice` refuses a pipeline made before it (the runtime's
+/// `MadeBeforeRecovery`).
+static PIPELINES: Mutex<Vec<(u64, u64, rt::ComputePipelineState)>> = Mutex::new(Vec::new());
 
 /// The step kernel's pipeline of `device`; for `sel`, whose step it is first made for.
 fn pipeline(device: &VulkanDevice, sel: &'static str) -> rt::ComputePipelineState {
+    let recoveries = crate::answer::recoveries();
     let mut pipelines = PIPELINES.lock();
-    if let Some((_, p)) = pipelines.iter().find(|(id, _)| *id == device.registry_id) {
+    pipelines.retain(|(id, at, _)| *id != device.registry_id || *at == recoveries);
+    if let Some((.., p)) = pipelines.iter().find(|(id, ..)| *id == device.registry_id) {
         return p.clone();
     }
     let p = made(sel, || {
@@ -1139,7 +1144,7 @@ fn pipeline(device: &VulkanDevice, sel: &'static str) -> rt::ComputePipelineStat
             },
         )
     });
-    pipelines.push((device.registry_id, p.clone()));
+    pipelines.push((device.registry_id, recoveries, p.clone()));
     p
 }
 
