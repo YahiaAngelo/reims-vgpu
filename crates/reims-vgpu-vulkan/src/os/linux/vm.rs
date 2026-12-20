@@ -494,7 +494,52 @@ pub(super) fn file(
     if mapped == libc::MAP_FAILED {
         return Err(refused("a view of guest pages", false));
     }
-    Ok(mapped.addr().to_u64())
+    let first = mapped.addr().to_u64();
+    off_huge_pages(first, length, backing.offset);
+    Ok(first)
+}
+
+/// The size a huge page of a file's pages is aligned to in a mapping on a host of 4 KiB pages,
+/// whose multiples the larger pages of other hosts are: 2 MiB.
+const HUGE_ALIGN: u64 = 2 << 20;
+
+/// Whether views of guest RAM must stay off huge pages: on Linux 6.11 to 7.1, which build a
+/// udmabuf over a large folio wrongly (an entry a base page naming the folio's head page and the
+/// page's offset in it; amdgpu's import then binds the buffer's pages after the first to other
+/// pages, overwriting guest memory; fixed in 7.2 by 5bf888673e0d, upstream reims-vgpu issue 185).
+/// QEMU advises guest RAM's own mapping the same on those kernels (vphone-linux's qemu,
+/// `system/physmem.c`). `VPHONE_RAM_NOHUGEPAGE=1` or `0` overrides the kernel check.
+fn huge_pages_unsafe() -> bool {
+    static UNSAFE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *UNSAFE.get_or_init(|| {
+        if let Ok(v) = std::env::var("VPHONE_RAM_NOHUGEPAGE")
+            && !v.is_empty()
+        {
+            return v.starts_with('1');
+        }
+        let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
+            return false;
+        };
+        let mut parts = release.trim().split(['.', '-']);
+        let major: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        let minor: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+        (major, minor) >= (6, 11) && (major, minor) < (7, 2)
+    })
+}
+
+/// Advises `length` bytes from `at`, a shared mapping just made of a file from byte `offset`,
+/// `MADV_NOHUGEPAGE` where its address and the offset agree modulo [`HUGE_ALIGN`] (only there
+/// can a fault or khugepaged put the file's pages on a huge folio through it) and
+/// [`huge_pages_unsafe`]. Mappings that follow on in one file agree alike, so they get the same
+/// advice and the kernel still joins them. A refusal changes nothing: a kernel without
+/// transparent huge pages refuses the advice and makes none. (Backported from upstream
+/// reims-vgpu d69ee3dfc, kept to the affected kernels.)
+fn off_huge_pages(at: u64, length: u64, offset: u64) {
+    if !at.wrapping_sub(offset).is_multiple_of(HUGE_ALIGN) || !huge_pages_unsafe() {
+        return;
+    }
+    // SAFETY: advice on a mapping just made, which changes none of its bytes.
+    unsafe { libc::madvise(ptr(at), length.to_usize(), libc::MADV_NOHUGEPAGE) };
 }
 
 /// A fresh range of `len` bytes, rounded up to whole pages, of zeros, that a view can be made of:
@@ -1225,6 +1270,14 @@ impl HostVm for LinuxVm {
             at += now;
         }
         KernReturn::SUCCESS
+    }
+
+    /// The budget's headroom ([`budget::HEADROOM`]): what the budget keeps short of itself for
+    /// what has no way but mappings of its own. A view kept only to be taken again has another,
+    /// being made again, so the views no object holds take no more of the room below the budget
+    /// than that.
+    fn idle_view_mappings(&self) -> Option<u64> {
+        Some(budget::HEADROOM)
     }
 }
 

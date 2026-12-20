@@ -133,12 +133,20 @@ fn runtime_ram(ranges: &[(u64, u64)], logged: bool) -> Option<rt::HostRam> {
             ))
         })
         .collect();
+    // The keep-alive the runtime drops once no device holds a chunk of the RAM: a keep of each
+    // range, which a wait for the imports over the RAM reads (`crate::remap::wait_unimported`).
+    let keeps: Vec<crate::remap::ImportKeep> = (pairs.iter())
+        .map(|&(at, length)| crate::remap::ImportKeep::new(at, length))
+        .collect();
     // SAFETY: each range is the host's own mapping of the guest's RAM, which the host keeps
     // mapped, readable and writable, with the same backing, while any device made over its
-    // memory map lives (`docs/api.md`, `RvgMemoryRange`); every device's use of it goes with the
-    // lease, which drops after core's teardown, and the runtime holds the RAM no longer than its
-    // uses and the objects and command buffers over it.
-    let ram = match unsafe { rt::HostRam::new(&pairs, None) } {
+    // memory map lives (`docs/api.md`, `RvgMemoryRange`), and until the runtime let go of the
+    // keep-alive where the host unmaps it (`crate::remap`, "Memory the library does not
+    // unmap"); every device's use of it goes with the lease, which drops after core's teardown,
+    // and the runtime holds the RAM no longer than its uses and the objects and command buffers
+    // over it.
+    let keep = crate::gpu::backing::keep_alive(keeps);
+    let ram = match unsafe { rt::HostRam::new(&pairs, Some(keep)) } {
         Ok(ram) => ram,
         Err(refusal) => {
             log::warn!(
@@ -424,8 +432,12 @@ mod tests {
         ];
         assert_eq!(b_bytes, [0, 0xa5, 0xa5]);
         drop((cb, e, q, a, b, lease));
-        // SAFETY: the mapping made above, which nothing uses any more.
-        assert_eq!(unsafe { libc::munmap(start, length.to_usize()) }, 0);
+        // Once the runtime freed its imports of the RAM's chunks (the RAM's keep-alive), which
+        // may come after the lease on one of its threads.
+        crate::remap::free_unimported(start.cast(), length, || {
+            // SAFETY: the mapping made above, which nothing uses any more.
+            assert_eq!(unsafe { libc::munmap(start, length.to_usize()) }, 0);
+        });
     }
     /// A device that copies the RAM by its runs ([`super::copies`]) gathers runs of it into a
     /// buffer, and scatters a buffer back into them, byte for byte in the runs' order, scattered
@@ -533,8 +545,12 @@ mod tests {
             "the buffer, in the runs' order; the rest as it was"
         );
         drop((cb, e, q, into, from, lease));
-        // SAFETY: the mapping made above, which nothing uses any more.
-        assert_eq!(unsafe { libc::munmap(start, length.to_usize()) }, 0);
+        // Once the runtime freed its imports of the RAM's chunks (the RAM's keep-alive), which
+        // may come after the lease on one of its threads.
+        crate::remap::free_unimported(start.cast(), length, || {
+            // SAFETY: the mapping made above, which nothing uses any more.
+            assert_eq!(unsafe { libc::munmap(start, length.to_usize()) }, 0);
+        });
     }
 
     /// What a slab of guest RAM costs on this device (arch-shared-mem's design): placement heaps
@@ -790,8 +806,12 @@ mod tests {
         };
         assert_eq!(byte, 0x5a, "the fill reached the RAM");
         drop((q, placed, keep, lease));
-        // SAFETY: the mapping made above, which nothing uses any more.
-        assert_eq!(unsafe { libc::munmap(start, length.to_usize()) }, 0);
+        // Once the runtime freed its imports of the RAM's chunks (the RAM's keep-alive), which
+        // may come after the lease on one of its threads.
+        crate::remap::free_unimported(start.cast(), length, || {
+            // SAFETY: the mapping made above, which nothing uses any more.
+            assert_eq!(unsafe { libc::munmap(start, length.to_usize()) }, 0);
+        });
     }
 
     /// What a slab's buffers cost as no-copy buffers over its pages, each at an offset of a buffer

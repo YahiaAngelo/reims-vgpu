@@ -456,12 +456,12 @@ pub(crate) fn learn_view_imports(device: &rt::Device) {
     }
 }
 
-/// The pages of [`learn_view_imports`]' probe, its view and the file pages it shows, each `length`
-/// bytes from its first byte: unmapped as it drops, which, where the probe's buffer was made, is
-/// the runtime's drop of the buffer's keep-alive, once it freed the import (Vulkan requires
-/// imported pages to stay mapped while the import lives, `crate::remap`'s module docs); a free on
-/// another of the runtime's threads (its residency thread's) may come after the buffer's release
-/// returned.
+/// The pages of [`learn_view_imports`]' probe, its view and the file pages it shows, each
+/// `length` bytes from its first byte: unmapped as it drops, which, where the probe's buffer was
+/// made, is the runtime's drop of the buffer's keep-alive, once it freed the import (Vulkan
+/// requires imported pages to stay mapped while the import lives, `crate::remap`'s module docs);
+/// a free on another of the runtime's threads (its residency thread's) may come after the
+/// buffer's release returned.
 #[derive(Debug)]
 struct ProbePages {
     view: u64,

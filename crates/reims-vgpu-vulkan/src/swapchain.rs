@@ -545,6 +545,107 @@ pub fn report_gpu_time(
         .is_ok()
 }
 
+/// Why `Swapchain::make` made no swapchain, by whether Vulkan was asked for one with the old
+/// swapchain as its `oldSwapchain`, which retires the old one whatever the answer.
+#[derive(Debug)]
+enum Unmade {
+    /// Refused before the create: the old swapchain is still the window's.
+    Unasked(Refused),
+    /// The create, or the wrap of its images, refused: the old swapchain is retired.
+    Asked(Refused),
+}
+
+/// The steps of a remake ([`remake`]), apart from the swapchain, so that their order is tested
+/// without a window system.
+trait Remaking {
+    /// A swapchain.
+    type Chain;
+    /// Takes the current swapchain out, once its frames have completed.
+    fn take_current(&mut self) -> Option<Self::Chain>;
+    /// Whether a retired swapchain lives.
+    fn has_retired(&self) -> bool;
+    /// Destroys every retired swapchain, once its presents are complete.
+    fn end_retired(&mut self);
+    /// A new swapchain, with `old` as its `oldSwapchain`.
+    fn make(&mut self, old: Option<&Self::Chain>) -> Result<Self::Chain, Unmade>;
+    /// Retires `chain`: it is destroyed once its presents are complete.
+    fn retire(&mut self, chain: Self::Chain);
+    /// Makes `chain` the current swapchain, stale or not.
+    fn set_current(&mut self, chain: Option<Self::Chain>, stale: bool);
+}
+
+/// Makes the swapchain again (the module doc, "Size"). With no current swapchain to hand over,
+/// the retired ones go first: a create that passes no `oldSwapchain` is refused while one lives
+/// (`VK_ERROR_NATIVE_WINDOW_IN_USE_KHR`). A make refused before the create leaves the old
+/// swapchain current, stale, since Vulkan was never handed it: retired there, it would live on
+/// as the window's, and every later create, with none to hand over, would be refused. One the
+/// create refused, or the wrap of its images, retired the old one all the same.
+fn remake<R: Remaking>(r: &mut R) -> Result<(), Refused> {
+    let old = r.take_current();
+    if old.is_none() && r.has_retired() {
+        r.end_retired();
+    }
+    match r.make(old.as_ref()) {
+        Ok(chain) => {
+            if let Some(old) = old {
+                r.retire(old);
+            }
+            r.set_current(Some(chain), false);
+            Ok(())
+        }
+        Err(Unmade::Unasked(e)) => {
+            r.set_current(old, true);
+            Err(e)
+        }
+        Err(Unmade::Asked(e)) => {
+            if let Some(old) = old {
+                r.retire(old);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// A remake of `swapchain` at `size` pixels ([`remake`]).
+struct Remake<'a> {
+    /// The swapchain.
+    swapchain: &'a mut Swapchain,
+    /// The window's size in pixels.
+    size: (u64, u64),
+}
+
+impl Remaking for Remake<'_> {
+    type Chain = Chain;
+
+    fn take_current(&mut self) -> Option<Chain> {
+        self.swapchain.retire()
+    }
+
+    fn has_retired(&self) -> bool {
+        !self.swapchain.retired.is_empty()
+    }
+
+    fn end_retired(&mut self) {
+        self.swapchain
+            .end_retired("a swapchain made with none to hand over");
+    }
+
+    fn make(&mut self, old: Option<&Chain>) -> Result<Chain, Unmade> {
+        let old = old.map_or(vk::SwapchainKHR::null(), |c| c.raw);
+        self.swapchain.make(self.size, old)
+    }
+
+    fn retire(&mut self, chain: Chain) {
+        self.swapchain.retired.push(chain);
+        self.swapchain.collect();
+    }
+
+    fn set_current(&mut self, chain: Option<Chain>, stale: bool) {
+        self.swapchain.chain = chain;
+        self.swapchain.stale = stale;
+    }
+}
+
 /// A refusal naming `what` failed with `result`.
 fn refused(what: &str, result: vk::Result) -> Refused {
     Refused(format!("{what}: {result}"))
@@ -1092,27 +1193,31 @@ impl Swapchain {
         chain.images.get(usize::try_from(frame.index).ok()?)
     }
 
-    /// Makes the swapchain again at `size` pixels, after the old one's frames (the module doc).
+    /// Makes the swapchain again at `size` pixels, after the old one's frames (the module doc,
+    /// [`remake`]).
     fn remake(&mut self, size: (u64, u64)) -> Result<(), Refused> {
         if self.device_lost() {
             return Err(Refused("the Vulkan device is lost".to_owned()));
         }
-        let old = self.retire();
-        if self.device_lost() {
-            self.retired.extend(old);
-            self.collect();
-            return Err(Refused("the Vulkan device is lost".to_owned()));
-        }
-        let made = self.make(
+        remake(&mut Remake {
+            swapchain: self,
             size,
-            old.as_ref().map_or(vk::SwapchainKHR::null(), |c| c.raw),
-        );
-        // Retired whether or not the new one was made.
-        self.retired.extend(old);
-        self.collect();
-        self.chain = Some(made?);
-        self.stale = false;
-        Ok(())
+        })
+    }
+
+    /// Destroys every retired swapchain once its presents are known complete, waiting for their
+    /// fences, or where they do not tell it, for the presenting queue to idle (the module doc);
+    /// `why` is logged where it waits for the queue.
+    fn end_retired(&mut self, why: &str) {
+        let newest = self.retired.iter().map(Chain::last_present).max();
+        if let Some(newest) = newest
+            && !self.wait_fences(newest)
+        {
+            self.wait_idle(why);
+        }
+        for chain in std::mem::take(&mut self.retired) {
+            self.destroy(chain);
+        }
     }
 
     /// Takes the swapchain out once its frames have completed, waiting on nothing else; its
@@ -1342,16 +1447,26 @@ impl Swapchain {
 
     /// A swapchain for a window of `size` pixels, passing `old` as its `oldSwapchain`, its images
     /// wrapped as runtime textures (the module doc). A refusal for a lost surface marks it lost.
-    fn make(&mut self, size: (u64, u64), old: vk::SwapchainKHR) -> Result<Chain, Refused> {
+    fn make(&mut self, size: (u64, u64), old: vk::SwapchainKHR) -> Result<Chain, Unmade> {
+        if self.device_lost() {
+            return Err(Unmade::Unasked(Refused(
+                "the Vulkan device is lost".to_owned(),
+            )));
+        }
         let _wsi = WSI.lock();
         // SAFETY: the surface and physical device are live, of one instance.
         let caps = unsafe {
             self.surface_api
                 .get_physical_device_surface_capabilities(self.physical, self.surface)
         }
-        .map_err(|e| self.refused_by("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?;
-        let extent = extent_for(size, &caps)
-            .ok_or_else(|| Refused("the window's surface has no pixels for now".to_owned()))?;
+        .map_err(|e| {
+            Unmade::Unasked(self.refused_by("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))
+        })?;
+        let extent = extent_for(size, &caps).ok_or_else(|| {
+            Unmade::Unasked(Refused(
+                "the window's surface has no pixels for now".to_owned(),
+            ))
+        })?;
         let wanted = if self.is_mailbox() {
             MAILBOX_IMAGES
         } else {
@@ -1390,11 +1505,14 @@ impl Swapchain {
         }
         // SAFETY: a valid create info over the live surface; `old` is this swapchain's last.
         let raw = unsafe { self.swapchain_api.create_swapchain(&info) }
-            .map_err(|e| self.refused_by("vkCreateSwapchainKHR", e))?;
-        let images = self.wrap(raw, extent, usage, sharing).inspect_err(|_| {
-            // SAFETY: nothing was presented from the new swapchain.
-            unsafe { self.swapchain_api.destroy_swapchain(raw) };
-        })?;
+            .map_err(|e| Unmade::Asked(self.refused_by("vkCreateSwapchainKHR", e)))?;
+        let images = self
+            .wrap(raw, extent, usage, sharing)
+            .inspect_err(|_| {
+                // SAFETY: nothing was presented from the new swapchain.
+                unsafe { self.swapchain_api.destroy_swapchain(raw) };
+            })
+            .map_err(Unmade::Asked)?;
         Ok(Chain {
             raw,
             size,
@@ -1550,19 +1668,9 @@ impl Drop for Swapchain {
     fn drop(&mut self) {
         let last = self.retire();
         self.retired.extend(last);
-        if !self.device_lost() {
-            // An image pending with no swapchain left: its fence is settled before it goes.
-            let _ = self.settle_fence();
-            let newest = self.retired.iter().map(Chain::last_present).max();
-            if let Some(newest) = newest
-                && !self.wait_fences(newest)
-            {
-                self.wait_idle("the window's end");
-            }
-        }
-        for chain in std::mem::take(&mut self.retired) {
-            self.destroy(chain);
-        }
+        // An image pending with no swapchain left: its fence is settled before it goes.
+        let _ = self.settle_fence();
+        self.end_retired("the window's end");
         let _wsi = WSI.lock();
         // SAFETY: every present is complete, so nothing waits on a fence any more, nor uses the
         // surface.
@@ -1825,5 +1933,132 @@ mod tests {
             assert_eq!(taken, answer);
             assert_eq!(asked, [TAKE_NS]);
         }
+    }
+
+    /// A window system as a remake meets it ([`Remaking`]), where nothing tells that a retired
+    /// swapchain's presents are complete (a device without present fences, the window drawing
+    /// nothing new): its swapchains are numbers, and its create keeps Vulkan's rule that a window
+    /// with a swapchain, a retired one included, refuses a create with no `oldSwapchain`
+    #[derive(Default)]
+    struct Window {
+        /// Whether the surface has pixels for now.
+        pixels: bool,
+        /// Whether the create refuses (as for want of memory).
+        refusing: bool,
+        /// The swapchains the window has: made and not destroyed.
+        live: Vec<u32>,
+        /// The current swapchain.
+        current: Option<u32>,
+        /// Whether it is stale.
+        stale: bool,
+        /// The retired swapchains.
+        retired: Vec<u32>,
+        /// Each create's `oldSwapchain`.
+        creates: Vec<Option<u32>>,
+        /// The last swapchain made.
+        made: u32,
+    }
+
+    impl Remaking for Window {
+        type Chain = u32;
+
+        fn take_current(&mut self) -> Option<u32> {
+            self.current.take()
+        }
+
+        fn has_retired(&self) -> bool {
+            !self.retired.is_empty()
+        }
+
+        fn end_retired(&mut self) {
+            for chain in std::mem::take(&mut self.retired) {
+                self.live.retain(|&c| c != chain);
+            }
+        }
+
+        fn make(&mut self, old: Option<&u32>) -> Result<u32, Unmade> {
+            if !self.pixels {
+                return Err(Unmade::Unasked(Refused("no pixels for now".to_owned())));
+            }
+            self.creates.push(old.copied());
+            let refusal = if old.is_none() && !self.live.is_empty() {
+                Some(vk::Result::ERROR_NATIVE_WINDOW_IN_USE_KHR)
+            } else {
+                self.refusing
+                    .then_some(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+            };
+            if let Some(result) = refusal {
+                return Err(Unmade::Asked(refused("vkCreateSwapchainKHR", result)));
+            }
+            self.made += 1;
+            self.live.push(self.made);
+            Ok(self.made)
+        }
+
+        fn retire(&mut self, chain: u32) {
+            self.retired.push(chain);
+        }
+
+        fn set_current(&mut self, chain: Option<u32>, stale: bool) {
+            self.current = chain;
+            self.stale = stale;
+        }
+    }
+
+    /// A window whose first swapchain is made, its surface with pixels.
+    fn window() -> Window {
+        let mut w = Window {
+            pixels: true,
+            ..Window::default()
+        };
+        assert_eq!(remake(&mut w), Ok(()));
+        assert_eq!((w.current, &w.creates[..]), (Some(1), &[None][..]));
+        w
+    }
+
+    /// A make refused before the create (a surface with no pixels for now) keeps the old
+    /// swapchain current and stale, so the next make hands it over as `oldSwapchain`: retired
+    /// there, it stayed the window's, and every later create, with none to hand over, was refused
+    /// (`VK_ERROR_NATIVE_WINDOW_IN_USE_KHR`), the window keeping its last frame for good
+    #[test]
+    fn a_make_refused_before_the_create_keeps_the_old_swapchain_to_hand_over() {
+        let mut w = window();
+        w.pixels = false;
+        for _ in 0..3 {
+            assert!(remake(&mut w).is_err());
+            assert_eq!((w.current, w.stale), (Some(1), true));
+            assert!(w.retired.is_empty());
+        }
+        assert_eq!(w.creates, [None], "no create was asked");
+        w.pixels = true;
+        assert_eq!(remake(&mut w), Ok(()));
+        assert_eq!(w.creates, [None, Some(1)]);
+        assert_eq!(
+            (w.current, w.stale, &w.retired[..]),
+            (Some(2), false, &[1][..])
+        );
+    }
+
+    /// A refused create retires the old swapchain all the same, and a retired swapchain is the
+    /// window's until it is destroyed: the next make, with none to hand over, destroys the
+    /// retired ones first, so its create is not refused for them
+    #[test]
+    fn a_make_after_a_refused_create_ends_the_retired_swapchains_first() {
+        let mut w = window();
+        w.refusing = true;
+        let out_of_memory = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+        assert_eq!(
+            remake(&mut w),
+            Err(refused("vkCreateSwapchainKHR", out_of_memory))
+        );
+        assert_eq!(
+            (w.current, &w.retired[..], &w.live[..]),
+            (None, &[1][..], &[1][..])
+        );
+        w.refusing = false;
+        assert_eq!(remake(&mut w), Ok(()));
+        assert_eq!(w.creates, [None, Some(1), None]);
+        assert_eq!((w.current, &w.live[..]), (Some(2), &[2][..]));
+        assert!(w.retired.is_empty());
     }
 }
