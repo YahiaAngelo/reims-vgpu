@@ -316,6 +316,12 @@ pub struct DisplayLocked<P: Platform> {
     pub tex_buf: Option<P::Buffer>,
     /// The fragment shader's properties ([`DisplayFragmentShaderProperties`]).
     pub frag_shader_property_buf: Option<P::Buffer>,
+    /// The device's recoveries ([`GpuDevice::recoveries`]) as of which the three buffers above
+    /// were made: once it changes they are made again before the next encode, as a recovery may
+    /// leave buffers made before it on the lost device ([`DisplayCore::remake_after_recovery`]).
+    ///
+    /// [`GpuDevice::recoveries`]: crate::platform::device::GpuDevice::recoveries
+    pub buffers_at: u64,
     /// The frame presented last, held (`DisplayCore::has_current_frame` mirrors whether it is
     /// set, for the unlocked `signal_current_frame`).
     pub current_frame: Option<P::Texture>,
@@ -343,6 +349,7 @@ impl<P: Platform> DisplayLocked<P> {
             pos_buf: None,
             tex_buf: None,
             frag_shader_property_buf: None,
+            buffers_at: 0,
             current_frame: None,
             vtx_count: 0,
             pipeline: PipelineKey::default(),

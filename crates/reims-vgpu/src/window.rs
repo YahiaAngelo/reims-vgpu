@@ -48,7 +48,7 @@ use reims_vgpu_core::sync::Mutex;
 use reims_vgpu_window::policy::{self, Density, OfferedMode};
 use reims_vgpu_window::{Decoration, DrawnCursor, FrameSink, HostScreen, PixelRect, Window};
 
-use crate::display::{CursorGlyph, DisplayCallbacks, no_catch};
+use crate::display::{CursorGlyph, DisplayCallbacks, frame_or_dropped, no_catch};
 use crate::entry;
 use crate::stats::{self, DisplayStats};
 
@@ -449,26 +449,35 @@ impl<P: Platform> SinkDisplay<P> {
             MtlSize::new(target_region.width, target_region.height, 1),
         );
         let overlay = cursor.as_ref().map(cursor::Prepared::draw);
-        let encoded = display.encode_current_frame_with(
-            &command_buffer,
-            target,
-            frame_region,
-            overlay.as_ref(),
-        );
-        if !no_catch(encoded) {
+        let encoded = frame_or_dropped(|| {
+            display.encode_current_frame_with(
+                &command_buffer,
+                target,
+                frame_region,
+                overlay.as_ref(),
+            )
+        });
+        if encoded != Some(true) {
             return false;
         }
         if let Some(prepared) = &decorated {
             let size = (texture.width(), texture.height());
-            no_catch(display.encode_window_pass(
-                &command_buffer,
-                texture,
-                prepared.clears(),
-                &prepared.draws(size),
-            ));
+            let passed = frame_or_dropped(|| {
+                display.encode_window_pass(
+                    &command_buffer,
+                    texture,
+                    prepared.clears(),
+                    &prepared.draws(size),
+                )
+            });
+            if passed.is_none() {
+                return false;
+            }
         }
         frame.encoded(&command_buffer);
-        no_catch(command_buffer.commit(OnFault::Die));
+        if frame_or_dropped(|| command_buffer.commit(OnFault::Die)).is_none() {
+            return false;
+        }
         if let Some(stats) = &self.stats {
             stats.window_present();
         }

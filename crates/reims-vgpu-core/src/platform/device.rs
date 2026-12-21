@@ -49,6 +49,24 @@ pub fn note_relayed_gap() {
     RELAYED_GAP.with(|r| r.set(true));
 }
 
+/// How many refusals of objects a device recovery left on the lost device the platform answered
+/// with a raise ([`note_recovery_refusal`]).
+static RECOVERY_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// vphone-linux: notes that the platform answered a call that met an object a recovery of its
+/// device left on the lost device with a raise, where it would otherwise end the process (the
+/// Vulkan platform's `answer::recovery_refusal`). A caller on a path with no handler (a display's
+/// frame) reads [`recovery_refusals`] around its call, and drops the work where one came, rather
+/// than dying at the raise.
+pub fn note_recovery_refusal() {
+    RECOVERY_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+/// How many raises of [`note_recovery_refusal`] the process made so far.
+pub fn recovery_refusals() -> u64 {
+    RECOVERY_REFUSALS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Runs `create`, a call to a platform creator on this thread, and says whether the platform
 /// relayed a gap inside it ([`note_relayed_gap`]). A gap relayed inside it is also one of the
 /// enclosing call's, where calls nest.

@@ -2169,6 +2169,7 @@ static RECOVERY_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// would end the VM; a host step's refusal fails its command buffer as a victim of the GPU's
 /// recovery (`crate::gpu::command`). Counted, and logged at the first and at each power of two.
 fn recovery_refusal(sel: &'static str, line: String) -> Raise {
+    reims_vgpu_core::platform::device::note_recovery_refusal();
     let n = RECOVERY_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     if n.is_power_of_two() {
         log::warn!(

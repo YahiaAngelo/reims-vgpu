@@ -1808,6 +1808,114 @@ mod tests {
     }
 
     /// Fresh pages of the host a view can be made of, each byte `byte`.
+    /// vphone-linux: an object a device recovery left on the lost `VkDevice` (here a two-copy
+    /// `Managed` buffer, which the runtime does not carry) is a raise at every kind of send that
+    /// names it, never the process's death, outside strict mode: a blit's fill, a compute
+    /// encoder's buffer, a render encoder's vertex and fragment buffers; and in strict mode the
+    /// send dies
+    #[test]
+    fn an_object_a_recovery_left_raises_at_every_send() {
+        use reims_vgpu_core::platform::Platform;
+        use reims_vgpu_core::platform::blit::{BlitCmd, BlitEncoder};
+        use reims_vgpu_core::platform::command::{CommandBuffer, CommandQueue};
+        use reims_vgpu_core::platform::compute::{ComputeCmd, ComputeEncoder};
+        use reims_vgpu_core::platform::descriptor::RenderPassDescriptor;
+        use reims_vgpu_core::platform::device::GpuDevice;
+        use reims_vgpu_core::platform::render::{RenderCmd, RenderEncoder};
+        use reims_vgpu_core::platform::types::NsRange;
+        use reims_vgpu_core::platform::values::{ColorAttachmentSet, TextureDesc};
+        use reims_vgpu_core::raise::OnFault;
+        use reims_vgpu_core::testkit::capture::catch_death;
+
+        // A device of its own, as the recovery moves every user of the device. A `Managed`
+        // buffer on a GPU of its own memory is two copies, whose host copy's `contents` pointer
+        // is its pooled block's mapping, which the runtime's recovery leaves on the lost device.
+        let d = crate::gpu::device::tests::device_of_options(crate::platform::device_options());
+        if d.raw.properties().has_unified_memory {
+            eprintln!("LEFT-OBJECT: a device of unified memory keeps no two-copy buffer");
+            return;
+        }
+        let buffer = d
+            .new_buffer_of_length(OnFault::Die, PAGE, 0x10)
+            .unwrap()
+            .unwrap();
+        d.raw.recover_for_test().expect("the recovery");
+        let queue = d.new_command_queue().unwrap();
+        let refusals = reims_vgpu_core::platform::device::recovery_refusals;
+
+        let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+        let blit = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+        let before = refusals();
+        let fill = BlitCmd::FillBuffer {
+            buffer: &buffer,
+            range: NsRange::new(0, 16),
+            value: 1,
+        };
+        let filled = crate::answer::relaxed(|| blit.encode(OnFault::Die, fill));
+        assert!(filled.is_err(), "the fill raises");
+        assert!(refusals() > before, "the raise is counted");
+        drop((blit, cb));
+
+        let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+        let compute = cb.compute_encoder(OnFault::Return).unwrap().unwrap();
+        let buffers = [Some(&buffer)];
+        let set = ComputeCmd::SetBuffers {
+            buffers: &buffers,
+            offsets: &[0],
+            range: NsRange::new(0, 1),
+        };
+        assert!(crate::answer::relaxed(|| compute.encode(OnFault::Die, set)).is_err());
+        drop((compute, cb));
+
+        let p = crate::platform::tests::platform();
+        let desc = p.texture_descriptor(&TextureDesc {
+            pixel_format: 80,
+            width: 16,
+            height: 16,
+            usage: 4,
+            ..TextureDesc::default()
+        });
+        let target = d.new_texture(OnFault::Die, &desc).unwrap().unwrap();
+        let pass = p.render_pass_descriptor();
+        let attachment = ColorAttachmentSet {
+            texture: Some(Some(&target)),
+            load_action: Some(2),
+            store_action: Some(1),
+            ..ColorAttachmentSet::default()
+        };
+        pass.set_color_attachment(OnFault::Die, 0, &attachment)
+            .unwrap();
+        let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+        let render = cb.render_encoder(OnFault::Return, &pass).unwrap().unwrap();
+        for cmd in [
+            RenderCmd::SetVertexBuffer {
+                buffer: Some(&buffer),
+                offset: 0,
+                index: 0,
+            },
+            RenderCmd::SetFragmentBuffer {
+                buffer: Some(&buffer),
+                offset: 0,
+                index: 0,
+            },
+        ] {
+            let sel = cmd.selector();
+            assert!(
+                crate::answer::relaxed(|| render.encode(OnFault::Die, cmd)).is_err(),
+                "{sel}"
+            );
+        }
+        let strict = RenderCmd::SetFragmentBuffer {
+            buffer: Some(&buffer),
+            offset: 0,
+            index: 0,
+        };
+        let site = catch_death(|| render.encode(OnFault::Die, strict)).unwrap_err();
+        assert_eq!(site.file, "setFragmentBuffer:offset:atIndex:");
+        drop((render, cb));
+
+    }
+
     fn pages(count: u64, byte: u8) -> HostPtr {
         let at = crate::os::allocate_aliasable(count * PAGE).unwrap();
         // SAFETY: the pages were just allocated, readable and writable.

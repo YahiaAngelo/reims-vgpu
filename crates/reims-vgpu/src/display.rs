@@ -47,6 +47,27 @@ pub(crate) fn no_catch<T>(r: RaiseResult<T>) -> T {
     r.unwrap_or_else(|raised| raised.fatal())
 }
 
+/// vphone-linux: `call`'s value, a frame's encode or commit, or `None` where it raised at an
+/// object a recovery of the device left on the lost device
+/// ([`reims_vgpu_core::platform::device::note_recovery_refusal`]): the frame is dropped, logged,
+/// where the raise would end the process, and the next frame is made after the platform made
+/// again what it keeps. Any other raise dies, as [`no_catch`]'s.
+pub(crate) fn frame_or_dropped<T>(call: impl FnOnce() -> RaiseResult<T>) -> Option<T> {
+    use reims_vgpu_core::platform::device::recovery_refusals;
+    let before = recovery_refusals();
+    match call() {
+        Ok(v) => Some(v),
+        Err(_) if recovery_refusals() != before => {
+            log::warn!(
+                "a frame met an object the device's recovery left on the lost device: the frame \
+                 is dropped"
+            );
+            None
+        }
+        Err(raised) => raised.fatal(),
+    }
+}
+
 /// A display mode offered to the guest.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DisplayMode {
@@ -486,9 +507,10 @@ impl<P: Platform> Display<P> {
             let Some(command_buffer) = no_catch(queue.command_buffer(OnFault::Die)) else {
                 return Err(Error::Metal);
             };
-            let encoded =
-                no_catch(d.encode_current_frame(&command_buffer, target.texture(), region));
-            if !encoded {
+            let encoded = frame_or_dropped(|| {
+                d.encode_current_frame(&command_buffer, target.texture(), region)
+            });
+            if encoded != Some(true) {
                 return Err(Error::InvalidArgument);
             }
             Ok(Frame::new(command_buffer, target.clone_ref()))

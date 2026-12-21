@@ -896,6 +896,34 @@ mod encode_render_frame {
         }
     }
 
+    /// vphone-linux: after a recovery of the device, the next encode makes the strip's buffers
+    /// and the property buffer again, the properties copied over, and binds the new ones; an
+    /// encode with no recovery since makes none
+    #[test]
+    fn a_recovery_makes_the_display_buffers_again() {
+        let e = env();
+        let d = make(&e);
+        let ids = |d: &Display<P>| {
+            let g = d.display_mutex.lock();
+            [&g.pos_buf, &g.tex_buf, &g.frag_shader_property_buf].map(|b| b.as_ref().unwrap().id())
+        };
+        let before = ids(&d);
+        let props_before = props(&d);
+        let cb = cmdbuf(&e);
+        d.encode_render_frame(&texture(&e, 8, 8), &texture(&e, 8, 8), &cb, vp())
+            .unwrap();
+        assert_eq!(ids(&d), before, "no recovery, the same buffers");
+        e.p.world().recover();
+        let cb = cmdbuf(&e);
+        d.encode_render_frame(&texture(&e, 8, 8), &texture(&e, 8, 8), &cb, vp())
+            .unwrap();
+        let after = ids(&d);
+        for (old, new) in before.iter().zip(&after) {
+            assert_ne!(old, new, "made again");
+        }
+        assert_eq!(props(&d), props_before, "the properties copied over");
+    }
+
     /// Protection requirements go to the command buffer before the encoder.
     #[test]
     fn protection_requirements() {

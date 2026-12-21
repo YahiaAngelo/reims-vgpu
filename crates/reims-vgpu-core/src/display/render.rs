@@ -209,6 +209,7 @@ impl<P: Platform> Display<P> {
             crate::fatal!(DeathKind::PropertyBufferRefused)
         };
         g.frag_shader_property_buf = Some(frag);
+        g.buffers_at = mtl_device.recoveries();
         // The identity; the slopes stay the new buffer's zeros.
         self.update_color_matrix_locked(OnFault::Die, &g, &IDENTITY_COLOR_MATRIX)?;
         Ok(())
@@ -340,6 +341,76 @@ impl<P: Platform> DisplayCore<P> {
         self.encode_render_frame_locked(g, None, texture, command_buffer, viewport, overlay)
     }
 
+    /// vphone-linux: after a recovery of the device (its lost GPU made again behind it,
+    /// [`GpuDevice::recoveries`]), the strip's two buffers and the property buffer made again,
+    /// the strip's data written again and the properties copied over from the old buffer's
+    /// contents, under the display mutex, before the next encode. A recovery may leave a buffer
+    /// made before it on the lost device (the Vulkan platform's runtime leaves a `Managed`
+    /// buffer's host copy, and pooled `Shared` memory, there), where every later use of it is
+    /// refused, and the display's encodes pass `OnFault::Die`. A buffer the platform refuses
+    /// now leaves the old one in place, and the next encode tries again.
+    ///
+    /// [`GpuDevice::recoveries`]: crate::platform::device::GpuDevice::recoveries
+    fn remake_after_recovery(&self, g: &mut DisplayLocked<P>) {
+        let Some(device) = self.mtl_device() else {
+            return;
+        };
+        let now = device.recoveries();
+        if now == g.buffers_at || g.frag_shader_property_buf.is_none() {
+            return;
+        }
+        let made = |length: u64, options: u64| {
+            device
+                .new_buffer_of_length(OnFault::Return, length, options)
+                .ok()
+                .flatten()
+        };
+        let (Some(pos), Some(tex), Some(frag)) = (
+            made(64, 0),
+            made(32, 0),
+            made(
+                FRAG_SHADER_PROPERTIES_SIZE,
+                MTL_RESOURCE_STORAGE_MODE_MANAGED,
+            ),
+        ) else {
+            log::warn!(
+                "display: the device recovered, and the platform refused the display's buffers \
+                 again: the next encode tries again"
+            );
+            return;
+        };
+        GuestPtr::new(pos.contents()).copy_from(0, &f32_bytes(&POS_DATA), DeathKind::NullContents);
+        GuestPtr::new(tex.contents()).copy_from(0, &f32_bytes(&TEX_DATA), DeathKind::NullContents);
+        if let Some(old) = &g.frag_shader_property_buf {
+            let mut properties = [0u8; FRAG_SHADER_PROPERTIES_SIZE as usize];
+            GuestPtr::new(old.contents()).copy_to(0, &mut properties, DeathKind::NullContents);
+            GuestPtr::new(frag.contents()).copy_from(0, &properties, DeathKind::NullContents);
+        }
+        if frag
+            .did_modify_range(
+                OnFault::Return,
+                NsRange::new(0, FRAG_SHADER_PROPERTIES_SIZE),
+            )
+            .is_err()
+        {
+            return;
+        }
+        g.pos_buf = Some(pos);
+        g.tex_buf = Some(tex);
+        g.frag_shader_property_buf = Some(frag);
+        g.buffers_at = now;
+        log::info!("display: the device recovered: the display's buffers are made again");
+    }
+
+    /// vphone-linux: whether the device recovered since the property buffer was made
+    /// ([`DisplayCore::remake_after_recovery`]): its host bytes take a write still, which the
+    /// next encode copies into the buffer it makes again, but the old buffer is told of none, as
+    /// the platform may refuse it.
+    fn recovered_since(&self, g: &DisplayLocked<P>) -> bool {
+        self.mtl_device()
+            .is_some_and(|device| device.recoveries() != g.buffers_at)
+    }
+
     /// An encode of `frame`, taking the display mutex (tests; the product holds it).
     #[cfg(test)]
     pub(crate) fn encode_render_frame(
@@ -367,6 +438,7 @@ impl<P: Platform> DisplayCore<P> {
         viewport: MtlViewport,
         overlay: Option<&OverlayDraw<'_, P>>,
     ) -> RaiseResult<()> {
+        self.remake_after_recovery(g);
         // Still under the display mutex, in a pool (the pass descriptor and the encoder are
         // Metal's `+0`), which a raise leaves pushed.
         pool::around(&*self.platform, || {
@@ -568,6 +640,9 @@ impl<P: Platform> DisplayCore<P> {
             &f32_bytes(columns.as_flattened()),
             DeathKind::NullContents,
         );
+        if self.recovered_since(g) {
+            return Ok(());
+        }
         Ok(crate::nil_send!(
             g.frag_shader_property_buf,
             did_modify_range(on, NsRange::new(0, FRAG_SHADER_PROPERTIES_SIZE))
@@ -602,6 +677,9 @@ impl<P: Platform> DisplayCore<P> {
             &f32_bytes(&[zr, zg, zb, or, og, ob]),
             DeathKind::NullContents,
         );
+        if self.recovered_since(g) {
+            return Ok(());
+        }
         Ok(crate::nil_send!(
             g.frag_shader_property_buf,
             did_modify_range(
