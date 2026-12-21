@@ -1880,6 +1880,46 @@ mod tests {
         assert_eq!(buffer.gpu_address(), address, "the same address");
     }
 
+    /// vphone-linux: a loss of the device recovers with no later call of the program's
+    /// (`M2V_SIMULATE_DEVICE_LOSS=1`, the loss at the first commit, then nothing but a wait): the
+    /// runtime runs the recovery on a thread of its own, where it was the next call's, which a
+    /// program waiting for work only the recovery ends never made. In a child, as the variable
+    /// is read once per process
+    #[test]
+    fn a_loss_recovers_with_no_later_call() {
+        use reims_vgpu_core::platform::command::{CommandBuffer, CommandQueue};
+        use reims_vgpu_core::platform::device::GpuDevice;
+        use reims_vgpu_core::raise::OnFault;
+
+        const TEST: &str = "gpu::backing::tests::a_loss_recovers_with_no_later_call";
+        if std::env::var_os("RVG_CHILD").is_some_and(|c| c == TEST) {
+            let d = crate::gpu::device::tests::device_of_options(crate::platform::device_options());
+            let queue = d.new_command_queue().unwrap();
+            let before = crate::answer::recoveries();
+            let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+            cb.commit(OnFault::Return).unwrap();
+            let start = std::time::Instant::now();
+            while crate::answer::recoveries() == before
+                && start.elapsed() < std::time::Duration::from_secs(10)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            println!("recovered {}", crate::answer::recoveries() > before);
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env("RVG_CHILD", TEST)
+            .env("M2V_SIMULATE_DEVICE_LOSS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{out:?}");
+        assert!(stderr.contains("marking the VkDevice lost"), "{stderr}");
+        assert!(stdout.contains("recovered true"), "{stdout}\n{stderr}");
+    }
+
     /// vphone-linux: a detach that comes between a loss of the device and its recovery
     /// (`M2V_SIMULATE_DEVICE_LOSS=1`, the loss at the first commit) waits for the recovery and
     /// detaches the carried buffer, where it was refused and reims took it as detached, the
@@ -2005,6 +2045,9 @@ mod tests {
             }
             let reached = event.wait_until_signaled_value(COUNT, 30_000);
             println!("reached {reached} value {}", event.signaled_value());
+            // A loss at the last commit recovers on the runtime's own thread: the process ends
+            // once it did, as a driver's device making cut short by the exit may crash.
+            std::thread::sleep(std::time::Duration::from_secs(2));
             std::process::exit(0);
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
