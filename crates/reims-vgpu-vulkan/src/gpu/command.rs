@@ -1025,6 +1025,22 @@ impl CommandQueue<VulkanPlatform> for VulkanCommandQueue {
 fn failure(cb: &rt::CommandBuffer) -> Option<rt::CommandBufferError> {
     let e = cb.error()?;
     match e {
+        // vphone-linux: a host step refused an object a device recovery left on the lost
+        // `VkDevice`: the command buffer fails as a victim of the GPU's recovery, as Metal's GPU
+        // fails one, where the process would end (`crate::answer::left_by_recovery`).
+        rt::CommandBufferError::Refused
+            if !crate::answer::strict()
+                && cb
+                    .refusal()
+                    .is_some_and(|r| crate::answer::left_by_recovery(&r)) =>
+        {
+            log::warn!(
+                target: "reims_vgpu_vulkan::recovery",
+                "a command buffer's host step met an object the device's recovery left on the \
+                 lost VkDevice: it fails as a victim of the recovery"
+            );
+            return Some(rt::CommandBufferError::GpuRecoveryVictim);
+        }
         rt::CommandBufferError::Refused => refused_step("commit", cb),
         rt::CommandBufferError::PipelineCreation(_) => failed_pipeline("commit", cb),
         e => answered("commit", e, Some(cb)),

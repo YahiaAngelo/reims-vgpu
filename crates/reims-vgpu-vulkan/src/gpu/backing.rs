@@ -556,6 +556,18 @@ impl Backing {
                 }
                 return;
             }
+            // vphone-linux: an object a device recovery left on the lost `VkDevice` lies in no
+            // memory of the device that serves, and every use of it is refused: it is taken as
+            // detached, where the process would end (`crate::answer::left_by_recovery`).
+            Err(refused)
+                if !crate::answer::strict() && crate::answer::left_by_recovery(&refused) =>
+            {
+                log::warn!(
+                    target: "reims_vgpu_vulkan::recovery",
+                    "{DETACH}: an object the device's recovery left on the lost VkDevice: taken \
+                     as detached"
+                );
+            }
             Err(refused) => fatal_with_detail(
                 DeathId::Platform {
                     kind: DeathKind::Abort,

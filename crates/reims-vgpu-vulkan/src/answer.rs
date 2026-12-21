@@ -2129,6 +2129,9 @@ pub fn decide_describing<T>(
     descriptor: Option<&str>,
 ) -> RaiseResult<T> {
     let line = refusal_describing(&e, descriptor);
+    if left_by_recovery(&e) && !strict() {
+        return Err(recovery_refusal(sel, line));
+    }
     match e {
         Error::Invalid(ref i) if matches!(i.problem, rt::Problem::UnspecializedFunction { .. }) => {
             dies(sel, &line)
@@ -2138,6 +2141,44 @@ pub fn decide_describing<T>(
         }
         _ => dies(sel, &line),
     }
+}
+
+/// vphone-linux: whether `e` refuses an object a device recovery left on the lost `VkDevice`
+/// (`RuntimeGap::MadeBeforeRecovery`), or one whose making again there failed
+/// (`RuntimeGap::RemadeAfterRecoveryFailed`): the runtime's recovery carries most of the guest's
+/// objects to the new `VkDevice`, but not all (a detached no-copy buffer or heap, a pooled
+/// `Shared` buffer where no page block holds it, a texture over one of those).
+pub(crate) fn left_by_recovery(e: &Error) -> bool {
+    use metal2vulkan_runtime::RuntimeGap;
+    matches!(
+        e,
+        Error::NotImplemented(
+            RuntimeGap::MadeBeforeRecovery | RuntimeGap::RemadeAfterRecoveryFailed
+        )
+    )
+}
+
+/// How many refusals of objects a recovery left ([`left_by_recovery`]) the process answered as a
+/// fault ([`recovery_refusal`]).
+static RECOVERY_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// vphone-linux: the answer at `sel` to the runtime's refusal of an object a device recovery left
+/// ([`left_by_recovery`]), outside strict mode: a raise, whatever the call's label, never the
+/// process's death. Core faults the work it was decoding (the guest's exec answers an error,
+/// as for a GPU fault, which an iOS guest answers by making its objects again), where a death
+/// would end the VM; a host step's refusal fails its command buffer as a victim of the GPU's
+/// recovery (`crate::gpu::command`). Counted, and logged at the first and at each power of two.
+fn recovery_refusal(sel: &'static str, line: String) -> Raise {
+    let n = RECOVERY_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    if n.is_power_of_two() {
+        log::warn!(
+            target: "reims_vgpu_vulkan::recovery",
+            "{sel}: {line}: an object the device's recovery left on the lost VkDevice; the call \
+             faults its work instead of ending the process ({n} so far; REIMS_VGPU_STRICT=1 ends \
+             it here)"
+        );
+    }
+    Raise::platform(sel).with_detail(line)
 }
 
 /// The domain of every `NSError` this platform answers but a mesh render pipeline's of a stage
@@ -2621,6 +2662,25 @@ mod tests {
     use reims_vgpu_core::platform::device::relaying_gaps;
     use reims_vgpu_core::raise::{Origin, RaiseId};
     use reims_vgpu_core::testkit::capture::catch_death;
+
+    /// vphone-linux: a refusal of an object a device recovery left is a raise at the call by
+    /// default, whatever its label, and a death in strict mode
+    #[test]
+    fn an_object_a_recovery_left_raises_and_dies_only_in_strict_mode() {
+        use reims_vgpu_core::testkit::capture::catch_death;
+        let left = || Error::NotImplemented(rt::RuntimeGap::MadeBeforeRecovery);
+        for policy in [Policy::Dies, Policy::Fatal, Policy::Caught] {
+            let raised =
+                relaxed(|| decide::<()>("setFragmentBuffer:offset:atIndex:", policy, left()));
+            assert!(raised.is_err(), "{policy:?}");
+        }
+        let remade = Error::NotImplemented(rt::RuntimeGap::RemadeAfterRecoveryFailed);
+        assert!(relaxed(|| decide::<()>("x", Policy::Dies, remade)).is_err());
+        let site =
+            catch_death(|| decide::<()>("setFragmentBuffer:offset:atIndex:", Policy::Dies, left()))
+                .unwrap_err();
+        assert_eq!(site.file, "setFragmentBuffer:offset:atIndex:");
+    }
 
     fn invalid() -> Error {
         Error::Invalid(Invalid::new("fill_buffer", Problem::StorageMode))
