@@ -31,6 +31,7 @@
 //! ([`VIEWPORT_BOUNDS`], [`VIEWPORT_DIMENSION`]) is not drawn: only a bar of many large buttons
 //! at a high scale.
 
+use reims_vgpu_core::platform::device::GpuDevice as _;
 use std::sync::Arc;
 
 use reims_vgpu_core::display::pipeline::WindowDraw;
@@ -116,6 +117,10 @@ pub(crate) struct DecorPass<P: Platform> {
     atlas: Option<(Arc<Atlas>, P::Texture)>,
     /// The bar's background texel.
     background: Option<P::Texture>,
+    /// The device's recoveries as of which the objects above were made: once it changes they
+    /// are made again, as a recovery loses a texture's contents and may leave a buffer on the
+    /// lost device (vphone-linux).
+    made_at: u64,
     /// A refusal of the platform's has been logged.
     refusal_logged: bool,
 }
@@ -157,6 +162,7 @@ impl<P: Platform> DecorPass<P> {
             turned: None,
             atlas: None,
             background: None,
+            made_at: 0,
             refusal_logged: false,
         }
     }
@@ -180,6 +186,14 @@ impl<P: Platform> DecorPass<P> {
         };
         let device = display.mtl_device()?;
         let platform = display.platform();
+        let recoveries = device.recoveries();
+        if recoveries != self.made_at {
+            self.vertices = None;
+            self.turned = None;
+            self.atlas = None;
+            self.background = None;
+            self.made_at = recoveries;
+        }
         if self.vertices.is_none() {
             self.vertices = (self.own_buffer)(device, &vertex_bytes());
         }

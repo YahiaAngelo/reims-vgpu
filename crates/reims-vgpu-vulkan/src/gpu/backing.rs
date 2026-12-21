@@ -1808,6 +1808,78 @@ mod tests {
     }
 
     /// Fresh pages of the host a view can be made of, each byte `byte`.
+    /// vphone-linux: a no-copy buffer detached as its device recovers is carried to the new
+    /// `VkDevice` detached, at its Metal address: a command naming it still runs nothing, and the
+    /// runtime's rebind gives it new pages there (core's own path through a detached heap is the
+    /// `resource` test's)
+    #[test]
+    fn a_buffer_detached_through_a_recovery_stays_detached_and_rebinds() {
+        use reims_vgpu_core::platform::blit::{BlitCmd, BlitEncoder};
+        use reims_vgpu_core::platform::command::{CommandBuffer, CommandQueue};
+        use reims_vgpu_core::platform::device::GpuDevice;
+        use reims_vgpu_core::platform::resource::Buffer;
+        use reims_vgpu_core::platform::types::{CommandBufferStatus, NsRange};
+        use reims_vgpu_core::platform::values::{BufferDesc, OptionSet};
+        use reims_vgpu_core::raise::OnFault;
+
+        // A device of its own, as the recovery moves every user of the device.
+        let d = crate::gpu::device::tests::device_of_options(crate::platform::device_options());
+        let first = pages(1, 0xd0);
+        // SAFETY: the pages stay mapped for the process.
+        let contents = unsafe { reims_vgpu_core::platform::HostRange::new(first, PAGE) };
+        let buffer = d
+            .new_buffer(BufferDesc {
+                length: PAGE,
+                options: vec![OptionSet::StorageMode(0)],
+                pinned_gpu_address: None,
+                contents: Some(contents),
+                no_copy: true,
+                deallocator: None,
+            })
+            .unwrap()
+            .unwrap();
+        let address = buffer.gpu_address();
+        buffer.detach_backing().unwrap();
+        let before = crate::answer::recoveries();
+        d.raw.recover_for_test().expect("the recovery");
+        assert!(crate::answer::recoveries() > before);
+        assert_eq!(buffer.gpu_address(), address);
+        let queue = d.new_command_queue().unwrap();
+        let fill = |value: u8| {
+            let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+            let blit = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+            blit.encode(
+                OnFault::Die,
+                BlitCmd::FillBuffer {
+                    buffer: &buffer,
+                    range: NsRange::new(0, PAGE),
+                    value,
+                },
+            )
+            .unwrap();
+            blit.encode(OnFault::Die, BlitCmd::EndEncoding).unwrap();
+            cb.commit(OnFault::Die).unwrap();
+            cb.wait_until_completed(OnFault::Die).unwrap();
+            cb.status()
+        };
+        // Detached there still: the command runs nothing and its buffer fails (Metal's 8).
+        assert_eq!(fill(0x11), CommandBufferStatus::ERROR);
+        let second = pages(1, 0xe0);
+        // SAFETY: the pages stay mapped for the process.
+        unsafe {
+            buffer.raw.rebind_bytes_no_copy(
+                crate::os::host_memory(
+                    std::ptr::NonNull::new(second.as_ptr::<u8>()).unwrap(),
+                    true,
+                ),
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        assert_eq!(buffer.gpu_address(), address, "the same address");
+    }
+
     /// vphone-linux: an object a device recovery left on the lost `VkDevice` (here a two-copy
     /// `Managed` buffer, which the runtime does not carry) is a raise at every kind of send that
     /// names it, never the process's death, outside strict mode: a blit's fill, a compute
@@ -1913,7 +1985,6 @@ mod tests {
         let site = catch_death(|| render.encode(OnFault::Die, strict)).unwrap_err();
         assert_eq!(site.file, "setFragmentBuffer:offset:atIndex:");
         drop((render, cb));
-
     }
 
     fn pages(count: u64, byte: u8) -> HostPtr {

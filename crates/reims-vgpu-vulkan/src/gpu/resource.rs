@@ -4894,6 +4894,192 @@ pub(crate) mod tests {
         heap
     }
 
+    /// vphone-linux: core's detach heap, detached as its device recovers, is carried to the new
+    /// `VkDevice` detached: core gives it the guest's pages there as after any detach
+    /// ([`replace_heap`]), and a buffer placed in it then takes the GPU's fill into those pages
+    #[test]
+    fn a_heap_detached_through_a_recovery_takes_the_guests_pages_and_a_fill() {
+        use reims_vgpu_core::platform::blit::{BlitCmd, BlitEncoder};
+        use reims_vgpu_core::platform::command::{CommandBuffer, CommandQueue};
+        use reims_vgpu_core::platform::types::{CommandBufferStatus, NsRange};
+
+        let p = platform();
+        // A device of its own, as the recovery moves every user of the device.
+        let d = crate::gpu::device::tests::device_of_options(crate::platform::device_options());
+        let heap = detached_heap(&p, &d);
+        let address = heap.gpu_address();
+        d.raw.recover_for_test().expect("the recovery");
+        assert_eq!(heap.gpu_address(), address, "the same address");
+        let pages = guest_pages();
+        replace_heap(&p, &heap, pages);
+        let buffer = heap.new_buffer_of_length(0x1000, 0, 0).unwrap().unwrap();
+        let queue = d.new_command_queue().unwrap();
+        let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+        let blit = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+        let fill = BlitCmd::FillBuffer {
+            buffer: &buffer,
+            range: NsRange::new(0, 0x1000),
+            value: 0x5c,
+        };
+        blit.encode(OnFault::Die, fill).unwrap();
+        blit.encode(OnFault::Die, BlitCmd::EndEncoding).unwrap();
+        cb.commit(OnFault::Die).unwrap();
+        cb.wait_until_completed(OnFault::Die).unwrap();
+        assert_eq!(cb.status(), CommandBufferStatus::COMPLETED);
+        // SAFETY: the test's pages, which no command uses now.
+        let bytes = unsafe { std::slice::from_raw_parts(pages as *const u8, 0x1000) };
+        assert!(
+            bytes.iter().all(|&b| b == 0x5c),
+            "the fill in the guest's pages"
+        );
+    }
+
+    /// vphone-linux: a texture placed in core's detach heap, the heap detached as its device
+    /// recovers, is carried with it: once core gives the heap the guest's pages again, the
+    /// texture takes a fill and a copy out into a buffer of the heap, which lands in the pages
+    #[test]
+    fn a_texture_of_a_heap_detached_through_a_recovery_draws_again() {
+        use reims_vgpu_core::platform::blit::{BlitCmd, BlitEncoder};
+        use reims_vgpu_core::platform::command::{CommandBuffer, CommandQueue};
+        use reims_vgpu_core::platform::types::{CommandBufferStatus, MtlRegion, MtlSize};
+        use reims_vgpu_core::platform::values::TextureDesc;
+
+        let p = platform();
+        let d = crate::gpu::device::tests::device_of_options(crate::platform::device_options());
+        let heap = detached_heap(&p, &d);
+        replace_heap(&p, &heap, guest_pages());
+        let desc = p.texture_descriptor(&TextureDesc {
+            pixel_format: 80,
+            width: 16,
+            height: 16,
+            usage: 1,
+            resource_options: Some(0),
+            ..TextureDesc::default()
+        });
+        let texture = heap.new_texture(&desc, 0).unwrap().unwrap();
+        heap.detach_backing().unwrap();
+        d.raw.recover_for_test().expect("the recovery");
+        let pages = guest_pages();
+        replace_heap(&p, &heap, pages);
+        let at = over_pages() / 2;
+        let buffer = heap.new_buffer_of_length(1024, 0, at).unwrap().unwrap();
+        let texels = vec![0x3du8; 1024];
+        let region = MtlRegion::new(MtlOrigin::new(0, 0, 0), MtlSize::new(16, 16, 1));
+        let queue = d.new_command_queue().unwrap();
+        let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+        let blit = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+        for cmd in [
+            BlitCmd::FillTexture {
+                texture: &texture,
+                level: 0,
+                slice: 0,
+                region,
+                bytes: HostRange::of_slice(&texels),
+            },
+            BlitCmd::CopyTextureToBuffer {
+                source_texture: &texture,
+                source_slice: 0,
+                source_level: 0,
+                source_origin: MtlOrigin::new(0, 0, 0),
+                source_size: MtlSize::new(16, 16, 1),
+                destination_buffer: &buffer,
+                destination_offset: 0,
+                destination_bytes_per_row: 64,
+                destination_bytes_per_image: 1024,
+            },
+            BlitCmd::EndEncoding,
+        ] {
+            blit.encode(OnFault::Die, cmd).unwrap();
+        }
+        cb.commit(OnFault::Die).unwrap();
+        cb.wait_until_completed(OnFault::Die).unwrap();
+        assert_eq!(cb.status(), CommandBufferStatus::COMPLETED);
+        // SAFETY: the test's pages, which no command uses now.
+        let bytes = unsafe {
+            std::slice::from_raw_parts((pages + at) as *const u8, 1024)
+        };
+        assert!(bytes.iter().all(|&b| b == 0x3d), "the texture's texels in the guest's pages");
+    }
+
+    /// vphone-linux: passes go on through a recovery of their device: a render target and a
+    /// read-back buffer made before it are carried, and a pass that clears the target, copied
+    /// out, reads the clear colour before the recovery and after it
+    #[test]
+    fn passes_draw_on_through_a_recovery() {
+        use reims_vgpu_core::platform::blit::{BlitCmd, BlitEncoder};
+        use reims_vgpu_core::platform::command::{CommandBuffer, CommandQueue};
+        use reims_vgpu_core::platform::descriptor::RenderPassDescriptor;
+        use reims_vgpu_core::platform::render::{RenderCmd, RenderEncoder};
+        use reims_vgpu_core::platform::types::{ClearColor, CommandBufferStatus, MtlSize};
+        use reims_vgpu_core::platform::values::{ColorAttachmentSet, TextureDesc};
+
+        let p = platform();
+        let d = crate::gpu::device::tests::device_of_options(crate::platform::device_options());
+        let target = d
+            .new_texture(
+                OnFault::Die,
+                &p.texture_descriptor(&TextureDesc {
+                    pixel_format: 80,
+                    width: 16,
+                    height: 16,
+                    usage: 5,
+                    ..TextureDesc::default()
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        let out = d.new_buffer_of_length(OnFault::Die, 1024, 0).unwrap().unwrap();
+        let draw = |queue: &crate::gpu::command::VulkanCommandQueue, blue: f64| {
+            let pass = p.render_pass_descriptor();
+            let attachment = ColorAttachmentSet {
+                texture: Some(Some(&target)),
+                load_action: Some(2),
+                store_action: Some(1),
+                clear_color: Some(ClearColor {
+                    red: 0.0,
+                    green: 0.0,
+                    blue,
+                    alpha: 1.0,
+                }),
+                ..ColorAttachmentSet::default()
+            };
+            pass.set_color_attachment(OnFault::Die, 0, &attachment)
+                .unwrap();
+            let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+            let e = cb.render_encoder(OnFault::Return, &pass).unwrap().unwrap();
+            e.encode(OnFault::Die, RenderCmd::EndEncoding).unwrap();
+            let blit = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+            blit.encode(
+                OnFault::Die,
+                BlitCmd::CopyTextureToBuffer {
+                    source_texture: &target,
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::new(0, 0, 0),
+                    source_size: MtlSize::new(16, 16, 1),
+                    destination_buffer: &out,
+                    destination_offset: 0,
+                    destination_bytes_per_row: 64,
+                    destination_bytes_per_image: 1024,
+                },
+            )
+            .unwrap();
+            blit.encode(OnFault::Die, BlitCmd::EndEncoding).unwrap();
+            cb.commit(OnFault::Die).unwrap();
+            cb.wait_until_completed(OnFault::Die).unwrap();
+            assert_eq!(cb.status(), CommandBufferStatus::COMPLETED);
+            // SAFETY: the buffer's Shared bytes, read after its command buffer completed.
+            let first = unsafe { std::slice::from_raw_parts(out.contents().as_ptr::<u8>(), 4) };
+            first.to_vec()
+        };
+        let queue = d.new_command_queue().unwrap();
+        assert_eq!(draw(&queue, 1.0), [255, 0, 0, 255], "BGRA: blue before");
+        d.raw.recover_for_test().expect("the recovery");
+        assert_eq!(draw(&queue, 1.0), [255, 0, 0, 255], "blue after, on the same queue");
+        let fresh = d.new_command_queue().unwrap();
+        assert_eq!(draw(&fresh, 0.0), [0, 0, 0, 255], "black after, on a new queue");
+    }
+
     /// `heap`'s backing replaced with the pages at `address`, as core's first prepare gives a
     /// detached heap the guest's pages.
     fn replace_heap<P: Platform>(p: &P, heap: &P::Heap, address: u64) {

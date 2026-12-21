@@ -35,6 +35,7 @@
 //! (only near the far edge of a window over 8000 pixels across). Nothing here reaches the guest
 //! or the C API: the cursor is in the window's pixels alone.
 
+use reims_vgpu_core::platform::device::GpuDevice as _;
 use std::sync::Arc;
 
 use reims_vgpu_core::display::DisplayCore;
@@ -67,6 +68,9 @@ pub(crate) struct CursorPass<P: Platform> {
     own_texture: OwnTexture<P>,
     /// The glyph last drawn, and its texture.
     glyph: Option<(Arc<Glyph>, P::Texture)>,
+    /// The device's recoveries as of which the glyph's texture was made: once it changes it is
+    /// made again, as a recovery loses a texture's contents (vphone-linux).
+    made_at: u64,
     /// A refusal of the platform's has been logged.
     refusal_logged: bool,
 }
@@ -90,6 +94,7 @@ impl<P: Platform> CursorPass<P> {
         CursorPass {
             own_texture,
             glyph: None,
+            made_at: 0,
             refusal_logged: false,
         }
     }
@@ -111,6 +116,13 @@ impl<P: Platform> CursorPass<P> {
         let Some(pipeline) = display.overlay_pipeline(target.pixel_format()) else {
             return self.refused("the pipeline");
         };
+        if let Some(device) = display.mtl_device() {
+            let recoveries = device.recoveries();
+            if recoveries != self.made_at {
+                self.glyph = None;
+                self.made_at = recoveries;
+            }
+        }
         let texture = match &self.glyph {
             Some((drawn, texture)) if Arc::ptr_eq(drawn, &cursor.glyph) => texture.clone_ref(),
             _ => {
