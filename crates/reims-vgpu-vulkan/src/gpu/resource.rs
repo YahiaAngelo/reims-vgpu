@@ -5001,6 +5001,50 @@ pub(crate) mod tests {
         assert!(bytes.iter().all(|&b| b == 0x3d), "the texture's texels in the guest's pages");
     }
 
+    /// vphone-linux: a call between a device's loss and its recovery (`M2V_SIMULATE_DEVICE_LOSS=1`,
+    /// the loss at the first commit) on an object the recovery carries, here a `Shared`
+    /// texture's `replaceRegion:`, waits for the recovery and lands on the carried texture,
+    /// where it reached the lost device and was refused (`MadeBeforeRecovery`), a raise. In a
+    /// child, as the variable is read once per process
+    #[test]
+    fn a_call_between_a_loss_and_its_recovery_waits_for_it() {
+        use reims_vgpu_core::platform::command::{CommandBuffer, CommandQueue};
+        use reims_vgpu_core::platform::types::MtlSize;
+
+        const TEST: &str =
+            "gpu::resource::tests::a_call_between_a_loss_and_its_recovery_waits_for_it";
+        if std::env::var_os("RVG_CHILD").is_some_and(|c| c == TEST) {
+            let d = crate::gpu::device::tests::device_of_options(crate::platform::device_options());
+            let texture = d.new_texture(OnFault::Die, &bgra(16, 8, 0)).unwrap().unwrap();
+            let queue = d.new_command_queue().unwrap();
+            let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+            cb.commit(OnFault::Return).unwrap();
+            let texels: Vec<u8> = (0..16 * 8 * 4).map(|i| (i % 253) as u8).collect();
+            let region = MtlRegion::new(MtlOrigin::new(0, 0, 0), MtlSize::new(16, 8, 1));
+            let replaced =
+                crate::answer::relaxed(|| {
+                    texture.replace_region(region, 0, 0, HostRange::of_slice(&texels), 64, 0)
+                });
+            println!("replaced {}", replaced.is_ok());
+            println!("read back {}", read_back(&texture) == texels);
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env("RVG_CHILD", TEST)
+            .env("M2V_SIMULATE_DEVICE_LOSS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{out:?}");
+        assert!(stderr.contains("marking the VkDevice lost"), "{stderr}");
+        assert!(
+            stdout.contains("replaced true\nread back true"),
+            "{stdout}\n{stderr}"
+        );
+    }
+
     /// vphone-linux: passes go on through a recovery of their device: a render target and a
     /// read-back buffer made before it are carried, and a pass that clears the target, copied
     /// out, reads the clear colour before the recovery and after it

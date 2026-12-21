@@ -1762,9 +1762,20 @@ pub(crate) fn unheard<T>(call: impl FnOnce() -> T) -> T {
 /// a notice of this one.
 #[inline]
 fn inside<T>(sel: Option<&'static str>, call: impl FnOnce() -> T) -> T {
+    // vphone-linux: a call made between a device's loss and its recovery waits for the recovery
+    // first, at most `RECOVERY_WAIT` (one atomic load where none is under way): the objects it
+    // names are carried by then, where the call reached the lost device and was refused
+    // (`MadeBeforeRecovery`), and core faulted the guest's FIFO for it (an info command at the
+    // ninth loss of a Duo boot, whose guest then restarted its GPU in a loop). The recovery runs
+    // on the runtime's own thread; a caller holding what its releases take waits out the bound.
+    rt::wait_for_recoveries(RECOVERY_WAIT);
     // The call runs inside the one lookup, which a nested call here makes again.
     CALLS.with(|calls| inside_of(calls, sel, call))
 }
+
+/// vphone-linux: how long a call waits for a device recovery under way ([`inside`]): a recovery
+/// takes 0.3 to 1 s on the hosts measured.
+const RECOVERY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// [`inside`], of this thread's `calls`.
 #[inline]
