@@ -632,7 +632,11 @@ impl<P: Platform> TaskCore<P> {
 /// The paging buffer's completion: 1 when the buffer completed, else 3 with its error. The
 /// platform reads the buffer's status and error when the handler runs.
 fn completed(done: &Completion, info: CompletedInfo) {
-    if info.status == CommandBufferStatus::COMPLETED {
+    // vphone-linux: a GPU recovery's victim answers as completed, as an exec's does
+    // (`gpu_task::exec`'s `victim_answered_completed`): failed, the guest restarts its GPU.
+    let victim = (info.error.as_ref())
+        .is_some_and(crate::platform::types::NsErrorText::recovery_victim);
+    if info.status == CommandBufferStatus::COMPLETED || victim {
         done(ExecStatus::OK, None);
     } else {
         done(ExecStatus::GPU_OR_TIMEOUT, info.error);

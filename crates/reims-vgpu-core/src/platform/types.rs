@@ -374,6 +374,18 @@ pub struct NsErrorText {
     pub description: String,
 }
 
+impl NsErrorText {
+    /// vphone-linux: whether the error is a command buffer's that a GPU recovery failed with the
+    /// rest of the work in flight, none of its own doing: Metal's `MTLCommandBufferErrorInternal`
+    /// (1), "Discarded (victim of GPU error/recovery)", or the Vulkan platform's, whose runtime
+    /// recovers its lost `VkDevice` (`GpuRecoveryVictim`).
+    pub fn recovery_victim(&self) -> bool {
+        self.code == 1
+            && (self.description.contains("GpuRecoveryVictim")
+                || self.description.contains("victim of GPU error/recovery"))
+    }
+}
+
 impl std::fmt::Display for NsErrorText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.description)

@@ -293,20 +293,25 @@ impl<P: Platform> GpuTask<P> {
         reply.call((1, backing_ids, count));
     }
 
-    /// The exec buffer's completion, on a Metal thread: an error is 3; without paging-out
+    /// The exec buffer's completion, on a Metal thread: an error is 3 (but a GPU recovery's
+    /// victim's, [`victim_answered_completed`]); without paging-out
     /// behind it, it completes the host's token.
     fn exec_completed(&self, buffer: CompletedInfo, needs_complete: bool, gpu_completion: u64) {
         let mut status = 1;
+        let mut error = buffer.error;
         if buffer.status == CommandBufferStatus::ERROR {
             log::warn!(
                 "task {}: an exec's command buffer failed: {}",
                 self.id(),
-                error_text(buffer.error.as_ref())
+                error_text(error.as_ref())
             );
             status = 3;
+            if victim_answered_completed(self.id(), error.as_ref()) {
+                (status, error) = (1, None);
+            }
         }
         if !needs_complete {
-            self.complete_token(gpu_completion, status, buffer.error);
+            self.complete_token(gpu_completion, status, error);
         }
     }
 
@@ -339,11 +344,11 @@ impl<P: Platform> GpuTask<P> {
                 self.id(),
                 error_text(error.as_ref())
             );
-            self.complete_token(
-                gpu_completion,
-                3,
-                exec_buffer.as_ref().and_then(|b| b.error()),
-            );
+            let error = exec_buffer.as_ref().and_then(|b| b.error());
+            match victim_answered_completed(self.id(), error.as_ref()) {
+                true => self.complete_token(gpu_completion, 1, None),
+                false => self.complete_token(gpu_completion, 3, error),
+            }
         } else {
             self.complete_token(gpu_completion, 3, sync_buffer.error);
         }
@@ -655,6 +660,27 @@ impl<P: Platform> GpuTask<P> {
             reply.call(1);
         });
     }
+}
+
+/// vphone-linux: whether an exec of task `task` that failed with `error`, a victim of a GPU
+/// recovery (`NsErrorText::recovery_victim`), is answered to the guest as completed: its work is
+/// lost (a dropped frame), and the objects it named live on, carried by the recovery. Answered
+/// as failed, the guest's driver restarts its GPU ("Trying to restart GPU"), and its processes'
+/// objects go with the restart: an app brought forward after one recovery drew a black window,
+/// its execs naming objects of entries gone ("resource N not found"), until it was launched
+/// again. Said once a task as a line of the log.
+fn victim_answered_completed(
+    task: u32,
+    error: Option<&crate::platform::types::NsErrorText>,
+) -> bool {
+    if !error.is_some_and(crate::platform::types::NsErrorText::recovery_victim) {
+        return false;
+    }
+    log::info!(
+        "task {task}: the exec was a victim of a GPU recovery: answered to the guest as completed, \
+         its work lost, so the guest's driver does not restart its GPU"
+    );
+    true
 }
 
 #[cfg(test)]
@@ -975,6 +1001,46 @@ mod tests {
         assert_eq!(
             *tx.host.sent.lock(),
             vec!["complete 5 3".to_owned(), "complete 5 3".to_owned()]
+        );
+    }
+
+    /// vphone-linux: an exec buffer a GPU recovery failed with the rest of the work in flight
+    /// (Metal's "victim of GPU error/recovery", or the Vulkan runtime's `GpuRecoveryVictim`)
+    /// completes the token with 1, so the guest does not restart its GPU; any other failure of
+    /// code 1 completes it with 3
+    #[test]
+    fn a_recovery_victim_exec_completes_its_token() {
+        use crate::platform::types::NsErrorText;
+        let tx = ready(&rw_pages(4));
+        with_fifo(&tx, 1);
+        let error = |description: &str| NsErrorText {
+            domain: "MTLCommandBufferErrorDomain".to_owned(),
+            code: 1,
+            description: description.to_owned(),
+        };
+        for e in [
+            error("Discarded (victim of GPU error/recovery)"),
+            error("the Vulkan runtime's command buffer failed: GpuRecoveryVictim"),
+            error("Internal Error"),
+        ] {
+            tx.send(exec_message(1, 0, 5, Reply::new(|_| {})));
+            let ids = tx.p.world().committed();
+            assert_eq!(ids.len(), 1);
+            assert!(tx.p.world().complete(
+                ids[0],
+                CommandBufferStatus::ERROR,
+                Some(e),
+                crate::testkit::CompleteOn::Caller
+            ));
+            tx.task.fifos.lock()[&1].signaled.store(0, Ordering::SeqCst);
+        }
+        assert_eq!(
+            *tx.host.sent.lock(),
+            vec![
+                "complete 5 1".to_owned(),
+                "complete 5 1".to_owned(),
+                "complete 5 3".to_owned()
+            ]
         );
     }
 
