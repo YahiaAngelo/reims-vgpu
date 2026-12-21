@@ -370,6 +370,84 @@ pub(super) mod tests {
         })
     }
 
+    /// vphone-linux: a window's frames go on through recoveries of the display's device: each
+    /// frame after a recovery is drawn in a new frame queue, so the hangs a recovery may name in
+    /// the old one never revoke the window's (`SinkDisplay::frame_queue`), and every frame
+    /// completes
+    #[test]
+    fn frames_complete_in_a_new_queue_after_each_recovery() {
+        use reims_vgpu_core::platform::command::CommandBuffer as _;
+        use reims_vgpu_core::platform::types::CommandBufferStatus;
+        use reims_vgpu_core::raise::OnFault;
+        use reims_vgpu_core::tasks::isolation::TaskThreads;
+
+        use crate::display::{DisplayConfig, no_catch};
+        use crate::platform::api_state;
+        use crate::{Device, DeviceConfig, PixelFormat};
+
+        /// A frame drawn into the test's target, its command buffer kept.
+        struct Drawn<'a> {
+            texture: &'a Texture,
+            committed: Option<CommandBuffer>,
+        }
+
+        impl WindowFrame<VulkanPlatform> for &mut Drawn<'_> {
+            fn texture(&mut self) -> Option<&Texture> {
+                Some(self.texture)
+            }
+
+            fn encoded(&mut self, command_buffer: &CommandBuffer) {
+                self.committed = Some(command_buffer.clone_ref());
+            }
+        }
+
+        let platform = Arc::new(VulkanPlatform::new(Box::new(TaskThreads::new())));
+        let device = Device::with_platform(platform.clone(), DeviceConfig::default())
+            .expect("a Vulkan device");
+        let display = device
+            .new_display(DisplayConfig::new(0, 0x5eed_7a30))
+            .unwrap();
+        let queue = entry::run(|_| {
+            api_state(&platform)
+                .frame_queue(device.core().mtl_device_ref())
+                .unwrap()
+        });
+        let weak = display.core().downgrade();
+        let sink = SinkDisplay::new(weak.clone(), queue, own_texture);
+        let target = device
+            .new_frame_target(24, 20, PixelFormat::Bgra8Unorm)
+            .unwrap();
+        let draw = || {
+            entry::run(|_| {
+                let mut frame = Drawn {
+                    texture: target.texture(),
+                    committed: None,
+                };
+                assert!(sink.encode_decorated(rect(0, 0, 24, 20), None, None, &mut frame));
+                let committed = frame.committed.unwrap();
+                no_catch(committed.wait_until_completed(OnFault::Die));
+                committed.status()
+            })
+        };
+        let queue_now = || entry::run(|_| sink.frame_queue(&weak.upgrade().unwrap()).id());
+        assert_eq!(draw(), CommandBufferStatus::COMPLETED);
+        let first = queue_now();
+        for _ in 0..3 {
+            device
+                .core()
+                .mtl_device_ref()
+                .raw
+                .recover_for_test()
+                .expect("the recovery");
+            assert_eq!(
+                draw(),
+                CommandBufferStatus::COMPLETED,
+                "a frame after a recovery"
+            );
+        }
+        assert_ne!(queue_now(), first, "a new frame queue");
+    }
+
     /// A rectangle.
     fn rect(x: u64, y: u64, width: u64, height: u64) -> PixelRect {
         PixelRect {

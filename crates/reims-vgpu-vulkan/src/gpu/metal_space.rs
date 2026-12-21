@@ -627,7 +627,7 @@ struct Pool {
     /// The runtime's reservations of its range (`rt::Device::reserve_address_pool`), one on each
     /// device a buffer lies in it on, which those buffers' holds keep ([`Placing::pool_slot`]),
     /// each beside the device it was made through, named by the address of its properties
-    /// ([`Pool::reservation`]).
+    /// ([`Pool::live_reservation`]).
     reserved: Vec<(Weak<rt::AddressPool>, usize)>,
 }
 
@@ -658,18 +658,31 @@ impl Pool {
     /// properties where they are, so the address names it alone. The reservation's own device
     /// (`rt::AddressPool::device`) is that generation's handle, whose properties are a copy of
     /// its own at another address.
-    fn reservation(&mut self, device: &rt::Device) -> Result<Arc<rt::AddressPool>, rt::Error> {
+    ///
+    /// This is the live one, if any; [`Placing::pool_slot`] makes one where there is none, with
+    /// the space unlocked, and keeps it ([`Pool::adopt`]).
+    fn live_reservation(&mut self, device: &rt::Device) -> Option<Arc<rt::AddressPool>> {
         let named = std::ptr::from_ref(device.properties()).addr();
         self.reserved
             .retain(|(reserved, _)| reserved.strong_count() > 0);
-        let live = (self.reserved.iter()).filter(|&&(_, of)| of == named);
-        if let Some(reserved) = live.filter_map(|(reserved, _)| reserved.upgrade()).next() {
-            return Ok(reserved);
-        }
-        let at = rt::AddressPlacement::At(rt::GpuAddress(self.held.address()));
-        let reserved = Arc::new(device.reserve_address_pool(at, POOL_BYTES)?);
+        let mut live = (self.reserved.iter()).filter(|&&(_, of)| of == named);
+        live.find_map(|(reserved, _)| reserved.upgrade())
+    }
+
+    /// Where the runtime reserves its range ([`Pool::live_reservation`]).
+    fn placement(&self) -> rt::AddressPlacement {
+        rt::AddressPlacement::At(rt::GpuAddress(self.held.address()))
+    }
+
+    /// `reserved`, made on `device` for its range, kept as that device's reservation.
+    fn adopt(
+        &mut self,
+        device: &rt::Device,
+        reserved: Arc<rt::AddressPool>,
+    ) -> Arc<rt::AddressPool> {
+        let named = std::ptr::from_ref(device.properties()).addr();
         self.reserved.push((Arc::downgrade(&reserved), named));
-        Ok(reserved)
+        reserved
     }
 
     /// The lowest offset with `bytes` free, now taken.
@@ -1551,7 +1564,27 @@ impl Placing {
         let slot = self.slot.as_ref()?;
         let mut space = process();
         let pool = (space.pools.iter_mut()).find(|pool| pool.held.address() == slot.pool)?;
-        let made = pool.reservation(device);
+        let made = match pool.live_reservation(device) {
+            Some(reserved) => Ok(reserved),
+            None => {
+                // vphone-linux: the runtime's reservation is made with the space unlocked. The
+                // call may run the device's recovery, or wait for one under way, and the
+                // recovery lets go of buffers whose range tokens lock the space ([`Hold`]): a
+                // reservation under the lock hung a recovery for good (a Duo boot with
+                // `M2V_SIMULATE_DEVICE_LOSS`).
+                let placement = pool.placement();
+                drop(space);
+                let made = device.reserve_address_pool(placement, POOL_BYTES);
+                space = process();
+                let pool =
+                    (space.pools.iter_mut()).find(|pool| pool.held.address() == slot.pool)?;
+                match made {
+                    Ok(reserved) => Ok(pool.adopt(device, Arc::new(reserved))),
+                    // Another thread's reservation of the range on the device came first.
+                    Err(refused) => pool.live_reservation(device).ok_or(refused),
+                }
+            }
+        };
         drop(space);
         Some(made.map(|reserved| {
             self.reserved = Some(Arc::clone(&reserved));

@@ -434,8 +434,16 @@ pub(crate) fn host_range_remapped(bytes: HostPtr, length: u64) {
     if length == 0 {
         return;
     }
-    for (_, device) in DEVICES.lock().iter() {
-        device.raw.host_range_remapped(bytes, length);
+    // vphone-linux: told with the list unlocked. The runtime's call waits for a recovery of
+    // the device under way, which may run a deallocator that tells this too: under the lock, a
+    // recovery and every later creation of a mapping waited for each other.
+    let devices: Vec<_> = DEVICES
+        .lock()
+        .iter()
+        .map(|(_, device)| device.raw.clone())
+        .collect();
+    for device in devices {
+        device.host_range_remapped(bytes, length);
     }
 }
 

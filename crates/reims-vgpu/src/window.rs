@@ -273,8 +273,9 @@ pub(crate) struct SinkDisplay<P: Platform> {
     display: Weak<CoreDisplay<P>>,
     /// Its core, which the guest's cursor position is read through.
     core: Weak<DisplayCore<P>>,
-    /// The frame queue.
-    queue: P::CommandQueue,
+    /// The frame queue, and the device's recoveries as of which it was made: the first frame
+    /// after a recovery makes a new one ([`SinkDisplay::frame_queue`]).
+    queue: Mutex<(P::CommandQueue, u64)>,
     /// The display's statistics, where they are on.
     stats: Option<Arc<DisplayStats>>,
     /// What draws the guest's cursor over a frame; only the window's render thread draws.
@@ -313,7 +314,7 @@ impl<P: Platform> SinkDisplay<P> {
             stats: stats::of_display(&display),
             display,
             core,
-            queue,
+            queue: Mutex::new((queue, 0)),
             cursor: Mutex::new(cursor::CursorPass::new(own_texture)),
             decor: None,
         }
@@ -414,6 +415,29 @@ impl<P: Platform> SinkDisplay<P> {
         })
     }
 
+    /// The frame queue, made again on the display's device where it recovered since the queue was
+    /// made (vphone-linux). A recovery fails the command buffers in flight, and where it names
+    /// one of the frame queue's the hang, the queue counts it as Metal's queue counts a hang it
+    /// caused; a queue's second such failure revokes it, and every later frame of it fails
+    /// (`AccessRevoked`): a window black for good after two recoveries. A new queue counts none,
+    /// as Metal serves a new queue of a device whose other queues it revoked. The old one is
+    /// kept where the device makes none.
+    fn frame_queue(&self, display: &CoreDisplay<P>) -> P::CommandQueue {
+        use reims_vgpu_core::platform::Handle as _;
+        use reims_vgpu_core::platform::device::GpuDevice as _;
+        let mut queue = self.queue.lock();
+        if let Some(device) = display.mtl_device() {
+            let recoveries = device.recoveries();
+            if recoveries != queue.1 {
+                if let Some(made) = device.new_command_queue_unshared() {
+                    queue.0 = made;
+                }
+                queue.1 = recoveries;
+            }
+        }
+        queue.0.clone_ref()
+    }
+
     /// [`SinkDisplay::encode`]'s work, with the display held.
     fn commit_frame(
         &self,
@@ -423,7 +447,8 @@ impl<P: Platform> SinkDisplay<P> {
         decoration: Option<&Decoration>,
         mut frame: impl WindowFrame<P>,
     ) -> bool {
-        let Some(command_buffer) = no_catch(self.queue.command_buffer(OnFault::Die)) else {
+        let queue = self.frame_queue(display);
+        let Some(command_buffer) = no_catch(queue.command_buffer(OnFault::Die)) else {
             return false;
         };
         let Some(texture) = frame.texture() else {
