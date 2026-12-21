@@ -1880,6 +1880,52 @@ mod tests {
         assert_eq!(buffer.gpu_address(), address, "the same address");
     }
 
+    /// vphone-linux: command buffers ordered as core orders a FIFO's execs, each waiting for the
+    /// one before's scheduled signal of one shared event, go on through repeated losses of the
+    /// device (`M2V_SIMULATE_DEVICE_LOSS=3+`, a loss at every third commit): a victim of a loss,
+    /// even one that failed before it was scheduled, sets its scheduled signal, so the event
+    /// reaches the last one's value and none waits for good. In a child, as the variable is read
+    /// once per process
+    #[test]
+    fn ordered_command_buffers_go_on_through_repeated_losses() {
+        use reims_vgpu_core::platform::command::{CommandBuffer, CommandQueue};
+        use reims_vgpu_core::platform::device::GpuDevice;
+        use reims_vgpu_core::platform::event::{EventRef, SharedEvent};
+        use reims_vgpu_core::raise::OnFault;
+
+        const TEST: &str =
+            "gpu::backing::tests::ordered_command_buffers_go_on_through_repeated_losses";
+        const COUNT: u64 = 90;
+        if std::env::var_os("RVG_CHILD").is_some_and(|c| c == TEST) {
+            let d = crate::gpu::device::tests::device_of_options(crate::platform::device_options());
+            let event = d.new_shared_event().unwrap();
+            let queue = d.new_command_queue().unwrap();
+            for i in 0..COUNT {
+                let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+                if i > 0 {
+                    cb.encode_wait(Some(EventRef::Shared(&event)), i).unwrap();
+                }
+                cb.encode_signal_when_scheduled(Some(&event), i + 1).unwrap();
+                cb.commit(OnFault::Return).unwrap();
+            }
+            let reached = event.wait_until_signaled_value(COUNT, 30_000);
+            println!("reached {reached} value {}", event.signaled_value());
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env("RVG_CHILD", TEST)
+            .env("M2V_SIMULATE_DEVICE_LOSS", "3+")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let losses = stderr.matches("marking the VkDevice lost").count();
+        assert!(out.status.success(), "{out:?}");
+        assert!(losses >= 10, "the losses: {losses}\n{stderr}");
+        assert!(stdout.contains("reached true"), "{stdout}\n{stderr}");
+    }
+
     /// vphone-linux: an object a device recovery left on the lost `VkDevice` (here a two-copy
     /// `Managed` buffer, which the runtime does not carry) is a raise at every kind of send that
     /// names it, never the process's death, outside strict mode: a blit's fill, a compute
