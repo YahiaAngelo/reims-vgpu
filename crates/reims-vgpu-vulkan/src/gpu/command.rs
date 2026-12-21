@@ -320,7 +320,6 @@ pub struct CommandBufferObject {
     signals_scheduled: AtomicBool,
 }
 
-
 /// The submission handler of a command buffer that holds work for Metal's tiler
 /// ([`CommandBufferObject::tiler_work`]): Metal's allocation for that work. Metal takes its own
 /// allocation for the first such work in the process as it submits it to the GPU

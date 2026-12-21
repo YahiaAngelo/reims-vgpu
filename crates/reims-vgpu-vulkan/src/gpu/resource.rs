@@ -548,6 +548,39 @@ impl Alone {
     }
 }
 
+/// vphone-linux: `kind`, an optimized or untiled texture of a heap, kept apart from every other
+/// buffer and texture of its heap, the heap's cover included, in strict mode alone
+/// ([`crate::answer::strict`]); by default it is placed as any texture is, and the first such
+/// texture of each kind in the process writes a warning. The runtime's metal2vulkan 2026-11
+/// builds announce `heap-texture-untiled-layout` for the textures an iOS guest places in heaps
+/// over its pages on NVIDIA's driver, which the build of 2026-10 (v0.7) laid out without the
+/// announcement; dying beside the cover core makes with every heap ended the VM at boot. The
+/// cover, and the guest's pages under the heap, then show the runtime's layout of the texture's
+/// bytes where Metal's are its tiles (or, for an optimized depth texture, bytes past Metal's
+/// size): an iOS guest reads a heap texture's texels through the texture, not through the cover.
+fn alone_or_relayed(kind: Alone) -> Option<Alone> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static UNTILED: AtomicBool = AtomicBool::new(false);
+    static OPTIMIZED: AtomicBool = AtomicBool::new(false);
+    if crate::answer::strict() {
+        return Some(kind);
+    }
+    let once = match kind {
+        Alone::Untiled => &UNTILED,
+        Alone::Optimized => &OPTIMIZED,
+        Alone::TwoPlane => return Some(kind),
+    };
+    if !once.swap(true, Ordering::Relaxed) {
+        log::warn!(
+            target: "reims_vgpu_vulkan::heap",
+            "a heap texture is placed beside the buffers of its heap though it is {}; relayed \
+             (REIMS_VGPU_STRICT=1 ends the process here)",
+            kind.reason()
+        );
+    }
+    None
+}
+
 /// The relay at `sel`, or its death in strict mode ([`crate::answer::inexact`]), of `what` a
 /// depth or stencil texture without `allowGPUOptimizedContents`, whose creation or size query
 /// the runtime announced (`optimized-depth-stencil-texture`, [`crate::answer::HEARD`]): MoltenVK
@@ -2011,9 +2044,11 @@ impl Heap<VulkanPlatform> for VulkanHeap {
                 let alone = if heard.contains(&rt::Degradation::HeapTwoPlaneTexture) {
                     Some(Alone::TwoPlane)
                 } else if optimized {
-                    Some(Alone::Optimized)
+                    alone_or_relayed(Alone::Optimized)
+                } else if untiled {
+                    alone_or_relayed(Alone::Untiled)
                 } else {
-                    untiled.then_some(Alone::Untiled)
+                    None
                 };
                 let object = texture.life();
                 plain(|| self.placed.lock().place(sel, bytes, object, alone));
@@ -2381,6 +2416,25 @@ fn constant_values(
 pub(crate) mod tests {
     use std::alloc::{Layout, alloc_zeroed, dealloc};
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// vphone-linux: an untiled or optimized texture of a heap is kept apart from the heap's
+    /// cover, and dies beside it, in strict mode alone; by default it is placed as any texture
+    /// is. A two-plane texture is kept apart in both
+    #[test]
+    fn untiled_and_optimized_heap_textures_are_apart_only_in_strict_mode() {
+        for kind in [Alone::Untiled, Alone::Optimized] {
+            assert_eq!(alone_or_relayed(kind), Some(kind), "{kind:?} strict");
+            assert_eq!(
+                crate::answer::relaxed(|| alone_or_relayed(kind)),
+                None,
+                "{kind:?} relaxed"
+            );
+        }
+        assert_eq!(
+            crate::answer::relaxed(|| alone_or_relayed(Alone::TwoPlane)),
+            Some(Alone::TwoPlane)
+        );
+    }
 
     use reims_vgpu_core::platform::Platform;
     use reims_vgpu_core::platform::descriptor::TextureDescriptor as _;
@@ -3217,7 +3271,11 @@ pub(crate) mod tests {
         unsafe { std::ptr::copy_nonoverlapping(cpu.as_ptr(), memory.add(at), inside) };
         let mut rewritten = cpu.clone();
         rewritten.resize(span, 0);
-        assert_eq!(kernel_read(), rewritten, "a kernel's read after a CPU write");
+        assert_eq!(
+            kernel_read(),
+            rewritten,
+            "a kernel's read after a CPU write"
+        );
 
         // A blit into every texel writes the buffer's bytes inside the length and the tail past
         // it, which every path then reads, and no other byte of the memory changes.
@@ -3239,9 +3297,17 @@ pub(crate) mod tests {
             e.encode(OnFault::Die, copy).unwrap();
             e.encode(OnFault::Die, BlitCmd::EndEncoding).unwrap();
         });
-        assert_eq!(kernel_read(), written, "a kernel's read after a blit's write");
+        assert_eq!(
+            kernel_read(),
+            written,
+            "a kernel's read after a blit's write"
+        );
         assert_eq!(blit_read(), written, "a blit's read after a blit's write");
-        assert_eq!(host(at..at + inside), written[..inside], "the buffer's bytes");
+        assert_eq!(
+            host(at..at + inside),
+            written[..inside],
+            "the buffer's bytes"
+        );
         assert_eq!(host(0..at), laid[..at], "the bytes before the texels");
         assert_eq!(
             host(at + inside..MEMORY),
@@ -3266,9 +3332,7 @@ pub(crate) mod tests {
 
         drop((t, b, big, state, f, lib));
         // SAFETY: allocated above with `layout`; the buffer over it and its import are gone.
-        crate::remap::free_unimported(memory, MEMORY as u64, || unsafe {
-            dealloc(memory, layout)
-        });
+        crate::remap::free_unimported(memory, MEMORY as u64, || unsafe { dealloc(memory, layout) });
     }
 
     /// What a 2D array texture over a no-copy buffer of 64 KiB of host memory shows on `P`, made

@@ -5842,11 +5842,7 @@ pub(crate) mod tests {
             event.wait_until_signaled_value(1, 1),
         );
         drop((cb, e, pass, target, ro));
-        assert!(
-            crate::os::OsVm::new()
-                .deallocate(pages, PAGE)
-                .is_success()
-        );
+        assert!(crate::os::OsVm::new().deallocate(pages, PAGE).is_success());
         line
     }
 

@@ -178,9 +178,7 @@ fn format_answers(device: &rt::Device, format: u64) -> FormatAnswers {
     };
     let texture_buffer_alignment = TEXTURE_BUFFER_FORMATS
         .contains(&format)
-        .then(|| {
-            crate::gpu::caps::linear_alignment(device, pf).ok()
-        })
+        .then(|| crate::gpu::caps::linear_alignment(device, pf).ok())
         .flatten();
     let mut tiles = [[0; 3]; 9];
     let pairs = SPARSE_SAMPLE_COUNTS

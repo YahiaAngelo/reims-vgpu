@@ -2068,7 +2068,9 @@ pub fn work(enc: &VulkanComputeEncoder, sel: &'static str, work: Work<'_>) -> Ra
     let (step, guest) = work.arguments(sel);
     let (chunk, at) = u.step(predication, enc, sel, step, guest);
     drop(u);
-    send_dispatch(sel, || enc.with(sel, |e| work.indirect(e, &chunk, at + OUT)))
+    send_dispatch(sel, || {
+        enc.with(sel, |e| work.indirect(e, &chunk, at + OUT))
+    })
 }
 
 /// [`send`] for a dispatch (vphone-linux): a dispatch the runtime refuses as unsupported is
