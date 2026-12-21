@@ -298,12 +298,15 @@ fn computed(device: &rt::Device, private: &rt::PrivateProperties) -> (u64, Limit
             .any(|u| u.feature == feature)
     };
     let limits = Limits {
-        device_linear_texture_alignment_bytes: count(C::DeviceLinearTextureAlignmentBytes),
-        iosurface_read_only_texture_alignment_bytes: count(
-            C::IosurfaceReadOnlyTextureAlignmentBytes,
-        ),
-        iosurface_texture_alignment_bytes: count(C::IosurfaceTextureAlignmentBytes),
-        linear_texture_alignment_bytes: count(C::LinearTextureAlignmentBytes),
+        // vphone-linux: Metal's 16, as the runtime answered every device before its 2026-11-12
+        // builds (v0.7), not the GPU's own alignment it answers now (128 on NVIDIA's driver,
+        // 256 on RADV): an iOS guest lays out its IOSurfaces' rows at 64 bytes, and core refuses
+        // a surface texture whose rows miss this answer, where the runtime holds rows only to 16
+        // and shadows the image where the device's own would not sit there.
+        device_linear_texture_alignment_bytes: METAL_LINEAR_ALIGNMENT,
+        iosurface_read_only_texture_alignment_bytes: METAL_LINEAR_ALIGNMENT,
+        iosurface_texture_alignment_bytes: METAL_LINEAR_ALIGNMENT,
+        linear_texture_alignment_bytes: METAL_LINEAR_ALIGNMENT,
         max_compute_buffers: count(C::MaxComputeBuffers),
         max_compute_local_memory_sizes: count(C::MaxComputeLocalMemorySizes),
         max_compute_samplers: count(C::MaxComputeSamplers),
@@ -593,9 +596,8 @@ mod tests {
                 other => panic!("{other:?}: a count this test does not know"),
             };
             let answer = private.count(property);
-            assert_eq!(Some(ours), answer.value(), "{}", property.selector());
-            // A texture's row alignment, linear or an IOSurface's, is the device's images' (256 on
-            // RADV), past Metal's 16.
+            // vphone-linux: a texture's row alignment, linear or an IOSurface's, is Metal's 16
+            // here, whatever the runtime answers of the device's images (256 on RADV).
             if matches!(
                 property,
                 C::DeviceLinearTextureAlignmentBytes
@@ -603,12 +605,10 @@ mod tests {
                     | C::IosurfaceTextureAlignmentBytes
                     | C::IosurfaceReadOnlyTextureAlignmentBytes
             ) {
-                assert!(
-                    ours >= answer.metal(),
-                    "{}: below Metal's",
-                    property.selector()
-                );
+                assert_eq!(ours, METAL_LINEAR_ALIGNMENT, "{}", property.selector());
+                continue;
             } else {
+                assert_eq!(Some(ours), answer.value(), "{}", property.selector());
                 assert!(
                     ours <= answer.metal(),
                     "{}: past Metal's",
