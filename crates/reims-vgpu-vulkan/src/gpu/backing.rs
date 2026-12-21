@@ -1880,6 +1880,101 @@ mod tests {
         assert_eq!(buffer.gpu_address(), address, "the same address");
     }
 
+    /// vphone-linux: a detach that comes between a loss of the device and its recovery
+    /// (`M2V_SIMULATE_DEVICE_LOSS=1`, the loss at the first commit) waits for the recovery and
+    /// detaches the carried buffer, where it was refused and reims took it as detached, the
+    /// runtime's buffer left attached: the buffer then fails a command as detached, and a
+    /// rebind gives it pages the GPU fills. In a child, as the variable is read once per process
+    #[test]
+    fn a_detach_between_a_loss_and_its_recovery_detaches_the_carried_buffer() {
+        use reims_vgpu_core::platform::blit::{BlitCmd, BlitEncoder};
+        use reims_vgpu_core::platform::command::{CommandBuffer, CommandQueue};
+        use reims_vgpu_core::platform::device::GpuDevice;
+        use reims_vgpu_core::platform::types::{CommandBufferStatus, NsRange};
+        use reims_vgpu_core::platform::values::{BufferDesc, OptionSet};
+        use reims_vgpu_core::raise::OnFault;
+
+        const TEST: &str = "gpu::backing::tests::\
+                            a_detach_between_a_loss_and_its_recovery_detaches_the_carried_buffer";
+        if std::env::var_os("RVG_CHILD").is_some_and(|c| c == TEST) {
+            let d = crate::gpu::device::tests::device_of_options(crate::platform::device_options());
+            let first = pages(1, 0xd0);
+            // SAFETY: the pages stay mapped for the process.
+            let contents = unsafe { reims_vgpu_core::platform::HostRange::new(first, PAGE) };
+            let buffer = d
+                .new_buffer(BufferDesc {
+                    length: PAGE,
+                    options: vec![OptionSet::StorageMode(0)],
+                    pinned_gpu_address: None,
+                    contents: Some(contents),
+                    no_copy: true,
+                    deallocator: None,
+                })
+                .unwrap()
+                .unwrap();
+            let queue = d.new_command_queue().unwrap();
+            // The first commit marks the device lost; nothing recovers it before the detach.
+            let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+            cb.commit(OnFault::Return).unwrap();
+            let detached = buffer.raw.detach_backing();
+            println!("detached {detached:?}");
+            let fill = |value: u8| {
+                let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+                let blit = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+                blit.encode(
+                    OnFault::Die,
+                    BlitCmd::FillBuffer {
+                        buffer: &buffer,
+                        range: NsRange::new(0, PAGE),
+                        value,
+                    },
+                )
+                .unwrap();
+                blit.encode(OnFault::Die, BlitCmd::EndEncoding).unwrap();
+                cb.commit(OnFault::Die).unwrap();
+                cb.wait_until_completed(OnFault::Die).unwrap();
+                cb.status()
+            };
+            println!("detached fill {}", fill(0x11).0);
+            let second = pages(1, 0xe0);
+            // SAFETY: the pages stay mapped for the process.
+            unsafe {
+                buffer.raw.rebind_bytes_no_copy(
+                    crate::os::host_memory(
+                        std::ptr::NonNull::new(second.as_ptr::<u8>()).unwrap(),
+                        true,
+                    ),
+                    None,
+                    None,
+                )
+            }
+            .unwrap();
+            println!("rebound fill {}", fill(0x22).0);
+            // SAFETY: the test's pages, which no command uses now.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(second.as_ptr::<u8>(), usize::try_from(PAGE).unwrap())
+            };
+            println!("filled {}", bytes.iter().all(|&b| b == 0x22));
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env("RVG_CHILD", TEST)
+            .env("M2V_SIMULATE_DEVICE_LOSS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{out:?}");
+        assert!(stderr.contains("marking the VkDevice lost"), "{stderr}");
+        let want = format!(
+            "detached Ok(true)\ndetached fill {}\nrebound fill {}\nfilled true",
+            CommandBufferStatus::ERROR.0,
+            CommandBufferStatus::COMPLETED.0
+        );
+        assert!(stdout.contains(&want), "{stdout}\n{stderr}");
+    }
+
     /// vphone-linux: command buffers ordered as core orders a FIFO's execs, each waiting for the
     /// one before's scheduled signal of one shared event, go on through repeated losses of the
     /// device (`M2V_SIMULATE_DEVICE_LOSS=3+`, a loss at every third commit): a victim of a loss,
