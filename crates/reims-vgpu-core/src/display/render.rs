@@ -379,6 +379,12 @@ impl<P: Platform> DisplayCore<P> {
             );
             return;
         };
+        let Ok(gamma) = self.gamma_table_again(g) else {
+            log::warn!(
+                "display: the device recovered, and the platform refused the gamma table again"
+            );
+            return;
+        };
         GuestPtr::new(pos.contents()).copy_from(0, &f32_bytes(&POS_DATA), DeathKind::NullContents);
         GuestPtr::new(tex.contents()).copy_from(0, &f32_bytes(&TEX_DATA), DeathKind::NullContents);
         // The bytes last written (`DisplayLocked::frag_properties`), not the old buffer's, which
@@ -397,6 +403,9 @@ impl<P: Platform> DisplayCore<P> {
         g.pos_buf = Some(pos);
         g.tex_buf = Some(tex);
         g.frag_shader_property_buf = Some(frag);
+        if gamma.is_some() {
+            g.gamma_table_tex = gamma;
+        }
         g.buffers_at = now;
         log::info!("display: the device recovered: the display's buffers are made again");
     }

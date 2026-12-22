@@ -74,6 +74,42 @@ fn upload_gamma_slice<P: Platform>(
 }
 
 impl<P: Platform> DisplayCore<P> {
+    /// The descriptor of a gamma table's texture of `n` entries.
+    fn gamma_descriptor(&self, n: u32) -> P::TextureDescriptor {
+        self.platform.texture_descriptor(&TextureDesc {
+            texture_type: MTL_TEXTURE_TYPE_1D_ARRAY,
+            pixel_format: MTL_PIXEL_FORMAT_R32_FLOAT,
+            width: u64::from(n),
+            array_length: 3,
+            usage: MTL_TEXTURE_USAGE_SHADER_READ,
+            ..TextureDesc::default()
+        })
+    }
+
+    /// vphone-linux: the gamma table's texture made again after a recovery of the device, with
+    /// the entries last uploaded (`DisplayLocked::gamma_table`). `Err` where the platform refuses
+    /// it; `Ok(None)` where the display has no gamma table.
+    pub(super) fn gamma_table_again(&self, g: &DisplayLocked<P>) -> Result<Option<P::Texture>, ()> {
+        let n = u32::try_from(g.gamma_table.len() / 12).unwrap_or(0);
+        if g.gamma_table_tex.is_none() || n == 0 {
+            return Ok(None);
+        }
+        let device = self.mtl_device().ok_or(())?;
+        let tex = device
+            .new_texture(OnFault::Return, &self.gamma_descriptor(n))
+            .ok()
+            .flatten()
+            .ok_or(())?;
+        tex.set_label(GAMMA_TABLE_LABEL).map_err(drop)?;
+        let bytes_per_row = u64::from(n).wrapping_mul(4);
+        for slice in 0..3u32 {
+            let first = slice.wrapping_mul(n);
+            upload_gamma_slice::<P>(&tex, &g.gamma_table, n, slice.into(), first, bytes_per_row)
+                .map_err(drop)?;
+        }
+        Ok(Some(tex))
+    }
+
     /// The gamma table, taking the display mutex (tests; the product's present holds it).
     #[cfg(test)]
     pub(crate) fn update_gamma_table(
@@ -153,14 +189,7 @@ impl<P: Platform> DisplayCore<P> {
             g.gamma_table_tex = None;
         }
         if g.gamma_table_tex.is_none() {
-            let d = self.platform.texture_descriptor(&TextureDesc {
-                texture_type: MTL_TEXTURE_TYPE_1D_ARRAY,
-                pixel_format: MTL_PIXEL_FORMAT_R32_FLOAT,
-                width: u64::from(n),
-                array_length: 3,
-                usage: MTL_TEXTURE_USAGE_SHADER_READ,
-                ..TextureDesc::default()
-            });
+            let d = self.gamma_descriptor(n);
             let tex = match self
                 .mtl_device()
                 .map(|m| m.new_texture(OnFault::Return, &d))
@@ -186,6 +215,7 @@ impl<P: Platform> DisplayCore<P> {
             upload_gamma_slice::<P>(tex, &table, n, 1, n, bytes_per_row)?;
             upload_gamma_slice::<P>(tex, &table, n, 2, 2_u32.wrapping_mul(n), bytes_per_row)?;
         }
+        g.gamma_table = table.get(..twelve_n).unwrap_or_default().to_vec();
         // `f32`, with `n - 1` in `u32`.
         #[expect(clippy::as_conversions, reason = "u32 to f32 rounds to nearest")]
         let step = 1.0f32 / n.wrapping_sub(1) as f32;

@@ -339,6 +339,10 @@ pub struct DisplayLocked<P: Platform> {
     pub iosurface_pixel_format: u32,
     /// The gamma table's texture.
     pub gamma_table_tex: Option<P::Texture>,
+    /// vphone-linux: the gamma table's entries last uploaded (3 rows of `n` floats), which a
+    /// recovery's new texture takes (`DisplayCore::gamma_table_again`): the texture's contents go
+    /// with the lost device, and a table that reads zero makes the window black.
+    pub gamma_table: Vec<u8>,
     /// The protection requirements presented last.
     pub protection_requirements: u64,
     /// The guest display's colour space (its ICC profile bytes), taken when the guest marked it
@@ -364,6 +368,7 @@ impl<P: Platform> DisplayLocked<P> {
             pipeline: PipelineKey::default(),
             iosurface_pixel_format: 0,
             gamma_table_tex: None,
+            gamma_table: Vec::new(),
             protection_requirements: 0,
             guest_color_space: None,
         }
