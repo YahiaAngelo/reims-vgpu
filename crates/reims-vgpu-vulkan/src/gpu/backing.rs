@@ -1880,6 +1880,52 @@ mod tests {
         assert_eq!(buffer.gpu_address(), address, "the same address");
     }
 
+    /// vphone-linux: a command buffer made before a loss of the device, the shared event carried
+    /// past it, takes the event's wait, signal and scheduled signal (where the runtime refused
+    /// them as `MadeBeforeRecovery`, and core faulted the exec): it fails as the recovery's
+    /// victim, and its signals are set as it fails, so the event reaches the scheduled value
+    /// that orders the next exec. In a child, with `M2V_SIMULATE_DEVICE_LOSS=1`
+    #[test]
+    fn a_command_buffer_made_before_a_loss_signals_a_carried_event() {
+        use reims_vgpu_core::platform::command::{CommandBuffer, CommandQueue};
+        use reims_vgpu_core::platform::device::GpuDevice;
+        use reims_vgpu_core::platform::event::{EventRef, SharedEvent};
+        use reims_vgpu_core::raise::OnFault;
+
+        const TEST: &str =
+            "gpu::backing::tests::a_command_buffer_made_before_a_loss_signals_a_carried_event";
+        if std::env::var_os("RVG_CHILD").is_some_and(|c| c == TEST) {
+            let d = crate::gpu::device::tests::device_of_options(crate::platform::device_options());
+            let event = d.new_shared_event().unwrap();
+            let queue = d.new_command_queue().unwrap();
+            let old = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+            // The first commit marks the device lost; the recovery carries the event.
+            let first = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+            first.commit(OnFault::Return).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let calls = crate::answer::relaxed(|| {
+                old.encode_wait(Some(EventRef::Shared(&event)), 0)?;
+                old.encode_signal(Some(EventRef::Shared(&event)), 1)?;
+                old.encode_signal_when_scheduled(Some(&event), 2)?;
+                old.commit(OnFault::Return)
+            });
+            println!("calls {}", calls.is_ok());
+            println!("reached {}", event.wait_until_signaled_value(2, 5000));
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::process::exit(0);
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env("RVG_CHILD", TEST)
+            .env("M2V_SIMULATE_DEVICE_LOSS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{out:?}");
+        assert!(stdout.contains("calls true\nreached true"), "{stdout}\n{stderr}");
+    }
+
     /// vphone-linux: a loss of the device recovers with no later call of the program's
     /// (`M2V_SIMULATE_DEVICE_LOSS=1`, the loss at the first commit, then nothing but a wait): the
     /// runtime runs the recovery on a thread of its own, where it was the next call's, which a
