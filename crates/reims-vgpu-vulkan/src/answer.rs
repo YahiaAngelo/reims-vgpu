@@ -1293,7 +1293,7 @@ pub fn created_or_decided<T>(
 /// is placed; a kind whose answer the runtime states is Metal's (`rt::Exactness::Exact`: a
 /// performance or validity kind) or one of Metal's where Metal's own is not one value
 /// (`rt::Exactness::OneOfMetals`) is placed by that statement.
-pub const DIES: [rt::Degradation; 148] = [
+pub const DIES: [rt::Degradation; 149] = [
     rt::Degradation::ReleasedCommandState,
     rt::Degradation::TwoPlaneTextureCopy,
     rt::Degradation::TwoPlaneBufferBlit,
@@ -1441,6 +1441,10 @@ pub const DIES: [rt::Degradation; 148] = [
     rt::Degradation::SurfaceTexelsTail,
     rt::Degradation::TrianglePointSize,
     rt::Degradation::UnorderedFetchWithinDraw,
+    // vphone-linux: a raster order group run unordered within a draw on a device with no
+    // fragment interlock (metal2vulkan's `PrecisionNote::UnorderedRasterOrderGroups`), as the
+    // unordered fetch beside it.
+    rt::Degradation::UnorderedRasterOrderGroups,
     rt::Degradation::VisibilityPastEarlyMask,
 ];
 
