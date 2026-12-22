@@ -316,6 +316,12 @@ pub struct DisplayLocked<P: Platform> {
     pub tex_buf: Option<P::Buffer>,
     /// The fragment shader's properties ([`DisplayFragmentShaderProperties`]).
     pub frag_shader_property_buf: Option<P::Buffer>,
+    /// vphone-linux: the bytes last written into the property buffer, which a recovery's new
+    /// buffer takes (`DisplayCore::remake_after_recovery`): the old buffer's own bytes may be
+    /// gone with the lost device's memory (a pooled buffer on a device without host-pointer
+    /// import, Honeykrisp/Asahi), where reading them made the color matrix zeros and the window
+    /// black.
+    pub frag_properties: crate::sync::Mutex<[u8; crate::display::render::FRAG_PROPERTY_BYTES]>,
     /// The device's recoveries ([`GpuDevice::recoveries`]) as of which the three buffers above
     /// were made: once it changes they are made again before the next encode, as a recovery may
     /// leave buffers made before it on the lost device ([`DisplayCore::remake_after_recovery`]).
@@ -349,6 +355,9 @@ impl<P: Platform> DisplayLocked<P> {
             pos_buf: None,
             tex_buf: None,
             frag_shader_property_buf: None,
+            frag_properties: crate::sync::Mutex::new(
+                [0; crate::display::render::FRAG_PROPERTY_BYTES],
+            ),
             buffers_at: 0,
             current_frame: None,
             vtx_count: 0,

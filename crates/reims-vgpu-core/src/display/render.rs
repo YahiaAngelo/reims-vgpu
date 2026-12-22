@@ -381,11 +381,10 @@ impl<P: Platform> DisplayCore<P> {
         };
         GuestPtr::new(pos.contents()).copy_from(0, &f32_bytes(&POS_DATA), DeathKind::NullContents);
         GuestPtr::new(tex.contents()).copy_from(0, &f32_bytes(&TEX_DATA), DeathKind::NullContents);
-        if let Some(old) = &g.frag_shader_property_buf {
-            let mut properties = [0u8; FRAG_SHADER_PROPERTIES_SIZE as usize];
-            GuestPtr::new(old.contents()).copy_to(0, &mut properties, DeathKind::NullContents);
-            GuestPtr::new(frag.contents()).copy_from(0, &properties, DeathKind::NullContents);
-        }
+        // The bytes last written (`DisplayLocked::frag_properties`), not the old buffer's, which
+        // may be gone with the lost device's memory.
+        let properties = *g.frag_properties.lock();
+        GuestPtr::new(frag.contents()).copy_from(0, &properties, DeathKind::NullContents);
         if frag
             .did_modify_range(
                 OnFault::Return,
@@ -635,11 +634,9 @@ impl<P: Platform> DisplayCore<P> {
                 }
             }
         }
-        GuestPtr::new(contents).copy_from(
-            0,
-            &f32_bytes(columns.as_flattened()),
-            DeathKind::NullContents,
-        );
+        let bytes = f32_bytes(columns.as_flattened());
+        GuestPtr::new(contents).copy_from(0, &bytes, DeathKind::NullContents);
+        remember(g, 0, &bytes);
         if self.recovered_since(g) {
             return Ok(());
         }
@@ -672,11 +669,9 @@ impl<P: Platform> DisplayCore<P> {
         let contents = crate::nil_send!(g.frag_shader_property_buf, contents());
         let [zr, zg, zb] = at_zero;
         let [or, og, ob] = at_one;
-        GuestPtr::new(contents).copy_from(
-            SLOPE_AT_ZERO_OFFSET,
-            &f32_bytes(&[zr, zg, zb, or, og, ob]),
-            DeathKind::NullContents,
-        );
+        let bytes = f32_bytes(&[zr, zg, zb, or, og, ob]);
+        GuestPtr::new(contents).copy_from(SLOPE_AT_ZERO_OFFSET, &bytes, DeathKind::NullContents);
+        remember(g, SLOPE_AT_ZERO_OFFSET, &bytes);
         if self.recovered_since(g) {
             return Ok(());
         }
@@ -687,5 +682,20 @@ impl<P: Platform> DisplayCore<P> {
                 NsRange::new(0, FRAG_SHADER_PROPERTIES_SIZE)
             )
         )?)
+    }
+}
+
+/// vphone-linux: the property buffer's bytes, as `DisplayLocked::frag_properties` keeps them.
+pub(crate) const FRAG_PROPERTY_BYTES: usize = FRAG_SHADER_PROPERTIES_SIZE as usize;
+
+/// vphone-linux: `bytes`, written at `offset` of the property buffer, kept beside it
+/// (`DisplayLocked::frag_properties`) for a recovery's new buffer.
+fn remember<P: Platform>(g: &DisplayLocked<P>, offset: impl TryInto<usize>, bytes: &[u8]) {
+    let Ok(offset) = offset.try_into() else {
+        return;
+    };
+    let mut kept = g.frag_properties.lock();
+    if let Some(at) = kept.get_mut(offset..offset + bytes.len()) {
+        at.copy_from_slice(bytes);
     }
 }

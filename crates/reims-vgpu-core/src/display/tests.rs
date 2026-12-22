@@ -924,6 +924,35 @@ mod encode_render_frame {
         assert_eq!(props(&d), props_before, "the properties copied over");
     }
 
+    /// vphone-linux: a recovery's new property buffer takes the properties last written, a
+    /// color matrix and the gamma slopes, whatever the old buffer's bytes became: on a device
+    /// without host-pointer import (Honeykrisp/Asahi) the old buffer's memory goes with the lost
+    /// device, and reading it made the matrix zeros, the window black
+    #[test]
+    fn a_recovery_s_property_buffer_takes_the_properties_last_written() {
+        let e = env();
+        let d = make(&e);
+        let matrix = [[0.5f32, 0.0, 0.0, 0.1], [0.0, 0.5, 0.0, 0.2], [0.0, 0.0, 0.5, 0.3]];
+        d.update_color_matrix(OnFault::Die, &matrix).unwrap();
+        d.update_gamma_slopes([1.5, 1.25, 1.0], [0.5, 0.25, 0.125]).unwrap();
+        let written = props(&d);
+        // The old buffer's bytes gone, as the lost device's memory goes.
+        {
+            let g = d.display_mutex.lock();
+            let old = g.frag_shader_property_buf.as_ref().unwrap();
+            GuestPtr::new(old.contents()).copy_from(
+                0,
+                &[0u8; 96],
+                DeathKind::NullContents,
+            );
+        }
+        e.p.world().recover();
+        let cb = cmdbuf(&e);
+        d.encode_render_frame(&texture(&e, 8, 8), &texture(&e, 8, 8), &cb, vp())
+            .unwrap();
+        assert_eq!(props(&d), written, "the properties last written");
+    }
+
     /// Protection requirements go to the command buffer before the encoder.
     #[test]
     fn protection_requirements() {

@@ -5045,6 +5045,89 @@ pub(crate) mod tests {
         );
     }
 
+    /// vphone-linux: of two textures over one IOSurface over the guest's pages (the guest's
+    /// renderer's, and the display's over the same frame), the display's reads what the GPU
+    /// wrote through the renderer's after a recovery of their device, as before it: both are
+    /// carried over the same pages, and a copy out of the display's into a buffer made after the
+    /// recovery reads the bytes the renderer's fill wrote. On every route of the pages' import:
+    /// run with `M2V_NO_HOST_POINTER_IMPORT=1` too, the dma-buf route alone (Honeykrisp/Asahi),
+    /// where each texture lies in an image of its own the pages' bytes are copied into and out of
+    #[test]
+    fn a_surface_texture_reads_another_ones_writes_after_a_recovery() {
+        use reims_vgpu_core::platform::blit::{BlitCmd, BlitEncoder};
+        use reims_vgpu_core::platform::command::{CommandBuffer, CommandQueue};
+        use reims_vgpu_core::platform::types::{CommandBufferStatus, MtlRegion, MtlSize};
+
+        let d = crate::gpu::device::tests::device_of_options(crate::platform::device_options());
+        let (surface, pages, length) = crate::os::tests::bgra_surface_over_at(16, 8, 0);
+        let renderer = d
+            .new_texture_on_surface(&bgra(16, 8, 0), Some(&surface), 0)
+            .unwrap()
+            .unwrap();
+        let display = d
+            .new_texture_on_surface(&bgra(16, 8, 0), Some(&surface), 0)
+            .unwrap()
+            .unwrap();
+        let commit = |cb: &crate::gpu::command::VulkanCommandBuffer| {
+            cb.commit(OnFault::Die).unwrap();
+            cb.wait_until_completed(OnFault::Die).unwrap();
+            assert_eq!(cb.status(), CommandBufferStatus::COMPLETED);
+        };
+        let fill = |queue: &crate::gpu::command::VulkanCommandQueue, value: u8| {
+            let texels = vec![value; 16 * 8 * 4];
+            let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+            let blit = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+            blit.encode(
+                OnFault::Die,
+                BlitCmd::FillTexture {
+                    texture: &renderer,
+                    level: 0,
+                    slice: 0,
+                    region: MtlRegion::new(MtlOrigin::new(0, 0, 0), MtlSize::new(16, 8, 1)),
+                    bytes: HostRange::of_slice(&texels),
+                },
+            )
+            .unwrap();
+            blit.encode(OnFault::Die, BlitCmd::EndEncoding).unwrap();
+            commit(&cb);
+        };
+        let read = |queue: &crate::gpu::command::VulkanCommandQueue| {
+            let out = d.new_buffer_of_length(OnFault::Die, 512, 0).unwrap().unwrap();
+            let cb = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+            let blit = cb.blit_encoder(OnFault::Return).unwrap().unwrap();
+            blit.encode(
+                OnFault::Die,
+                BlitCmd::CopyTextureToBuffer {
+                    source_texture: &display,
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin::new(0, 0, 0),
+                    source_size: MtlSize::new(16, 8, 1),
+                    destination_buffer: &out,
+                    destination_offset: 0,
+                    destination_bytes_per_row: 64,
+                    destination_bytes_per_image: 512,
+                },
+            )
+            .unwrap();
+            blit.encode(OnFault::Die, BlitCmd::EndEncoding).unwrap();
+            commit(&cb);
+            // SAFETY: the buffer's Shared bytes, read after its command buffer completed.
+            unsafe { std::slice::from_raw_parts(out.contents().as_ptr::<u8>(), 512) }.to_vec()
+        };
+        let queue = d.new_command_queue().unwrap();
+        fill(&queue, 0x21);
+        assert!(read(&queue).iter().all(|&b| b == 0x21), "before the recovery");
+        d.raw.recover_for_test().expect("the recovery");
+        fill(&queue, 0x42);
+        assert!(read(&queue).iter().all(|&b| b == 0x42), "after the recovery");
+        let fresh = d.new_command_queue().unwrap();
+        fill(&fresh, 0x63);
+        assert!(read(&fresh).iter().all(|&b| b == 0x63), "after, on a new queue");
+        drop((renderer, display, surface));
+        crate::os::tests::free(pages, length);
+    }
+
     /// vphone-linux: passes go on through a recovery of their device: a render target and a
     /// read-back buffer made before it are carried, and a pass that clears the target, copied
     /// out, reads the clear colour before the recovery and after it
