@@ -424,6 +424,17 @@ pub struct RvgBytes {
     pub length: usize,
 }
 
+impl RvgBytes {
+    /// `bytes`, for the host to free with rvg_bytes_free.
+    pub(crate) fn of(bytes: Vec<u8>) -> RvgBytes {
+        let bytes = Box::into_raw(bytes.into_boxed_slice());
+        RvgBytes {
+            data: bytes.cast::<u8>(),
+            length: bytes.len(),
+        }
+    }
+}
+
 /// The Rust API's map of a host's `RvgMemoryMap`, with the files behind its ranges
 /// (`RvgDeviceConfig.memory_files`, NULL for none). `Err(RVG_ERR_INVALID_ARGUMENT)`, in this
 /// order: ranges that are NULL but counted; files without a map; a file entry
@@ -1005,13 +1016,40 @@ pub unsafe extern "C" fn rvg_device_finish_suspend(
         }
         match d.device.finish_suspend() {
             Ok(bytes) => {
-                let bytes = Box::into_raw(bytes.into_boxed_slice());
-                let out = RvgBytes {
-                    data: bytes.cast::<u8>(),
-                    length: bytes.len(),
-                };
                 // SAFETY: checked non-NULL; the caller's contract.
-                unsafe { state.write(out) };
+                unsafe { state.write(RvgBytes::of(bytes)) };
+                RVG_OK
+            }
+            Err(e) => status(e),
+        }
+    })
+}
+
+/// Writes the state of a device that rvg_device_pause paused, as rvg_device_finish_suspend's, and
+/// ends nothing: the device goes on after rvg_device_unpause. What the GPU holds of the guest's
+/// resources is in the guest's memory at the return, so a copy of that memory and this state,
+/// taken before the guest runs again, resume on another device. RVG_ERR_SUSPEND where the device
+/// is not paused. Free the state with rvg_bytes_free. May block and may call back.
+///
+/// # Safety
+/// `device` is NULL or a live device handle; `state` is NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_device_save_state(
+    device: *mut RvgDevice,
+    state: *mut RvgBytes,
+) -> RvgStatus {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            return RVG_ERR_INVALID_ARGUMENT;
+        };
+        if state.is_null() {
+            return RVG_ERR_INVALID_ARGUMENT;
+        }
+        match d.device.save_state() {
+            Ok(bytes) => {
+                // SAFETY: checked non-NULL; the caller's contract.
+                unsafe { state.write(RvgBytes::of(bytes)) };
                 RVG_OK
             }
             Err(e) => status(e),

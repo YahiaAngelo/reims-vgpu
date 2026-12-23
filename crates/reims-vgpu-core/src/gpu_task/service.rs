@@ -391,8 +391,21 @@ impl<P: Platform> GpuTask<P> {
     }
 
     /// Invalidates the resources the records name: 1, or 2 when it raises.
+    ///
+    /// vphone-linux: with no resource, the task maps its object lists now, which claims its objects
+    /// again after a resume ([`crate::tasks::Task::claim_objects`]).
     fn invalidate_resources(&self, resources: Vec<u8>, count: u32, reply: Reply<u32>) {
         self.job(move |this, hold| {
+            if count == 0
+                && let Err(t) = this.ensure_object_list_mapped(hold)
+            {
+                log::info!(
+                    "task {}: no object lists to claim yet: {}",
+                    this.id(),
+                    exception(&t)
+                );
+                hold.land(t);
+            }
             let invalidated = {
                 let records = records(&resources, count);
                 this.core().invalidate_resources(records)

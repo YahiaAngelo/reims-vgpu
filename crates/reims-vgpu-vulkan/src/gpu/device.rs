@@ -30,6 +30,7 @@ use metal2vulkan::pipeline::{ComputePipelineDescriptor, StageSource};
 use metal2vulkan_runtime as rt;
 use reims_vgpu_core::host::HostPtr;
 use reims_vgpu_core::platform::caps::{DeviceCaps, IdentityCaps};
+use reims_vgpu_core::platform::device::PlacementTops;
 use reims_vgpu_core::platform::device::{FunctionResolver, GpuDevice, NoCopyDeallocator};
 use reims_vgpu_core::platform::os::vm::HostVm;
 use reims_vgpu_core::platform::types::{
@@ -1792,9 +1793,34 @@ impl GpuDevice<VulkanPlatform> for VulkanDevice {
             other => unrepresentable(sel, &format!("resource type {other}")),
         };
         let ids: Vec<rt::ResourceId> = indices.iter().map(|&id| rt::ResourceId(id)).collect();
+        // vphone-linux: a late reservation counts too. Every task shares this device, and each
+        // reserves its own at a resume.
         send(sel, Policy::Dies, || {
-            self.raw.reserve_resource_ids(kind, &ids)
+            self.raw.reserve_resource_ids_late(kind, &ids)
         })
+    }
+
+    fn placement_tops(&self) -> Option<PlacementTops> {
+        Some(PlacementTops {
+            address: metal_space::process().top(),
+            texture: self.raw.resource_ids_top(rt::ResourceIdKind::Texture),
+            sampler: self.raw.resource_ids_top(rt::ResourceIdKind::SamplerState),
+        })
+    }
+
+    /// IDs number the elements of bounded tables, so they start over once half of one lies below
+    /// them: the guest's own are reserved again as each task's lists are read
+    /// ([`Self::reserve_resource_indices`]).
+    fn place_above(&self, tops: PlacementTops) {
+        metal_space::process().place_above(tops.address);
+        if tops.texture < 1 << 15 {
+            self.raw
+                .plain_resource_ids_from(rt::ResourceIdKind::Texture, tops.texture);
+        }
+        if tops.sampler < 512 {
+            self.raw
+                .plain_resource_ids_from(rt::ResourceIdKind::SamplerState, tops.sampler);
+        }
     }
 
     /// Metal's description of the format, the runtime's
@@ -2009,6 +2035,12 @@ impl GpuDevice<VulkanPlatform> for VulkanDevice {
             }
         };
         let nil = placed_nil(&placing, Nil::Heap);
+        if let Some(refused) = placing.pin_refused() {
+            log::warn!(
+                target: "reims_vgpu_vulkan::gpu",
+                "{sel}: Metal's space refused the pin: {refused:x?}"
+            );
+        }
         let descriptor =
             rt::HeapDescriptor::new(heap_type, desc.size, options).with_placement(placement);
         let storage = |made: Result<rt::Heap, rt::Error>| match made {
@@ -2124,6 +2156,12 @@ impl GpuDevice<VulkanPlatform> for VulkanDevice {
             metal_space::placing(desc.size, metal_space::Bytes::Heap, desc.pinned_gpu_address);
         let token = placing.token();
         let nil = placed_nil(&placing, Nil::Heap);
+        if let Some(refused) = placing.pin_refused() {
+            log::warn!(
+                target: "reims_vgpu_vulkan::gpu",
+                "{sel}: Metal's space refused the pin: {refused:x?}"
+            );
+        }
         let descriptor =
             rt::HeapDescriptor::new(heap_type, desc.size, options).with_placement(placement);
         let start = pointer(sel, bytes.ptr());

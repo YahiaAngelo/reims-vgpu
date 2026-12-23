@@ -836,6 +836,8 @@ impl Default for Samplers {
 pub struct MetalSpace {
     /// Each held run's first byte and its end. Runs never overlap.
     held: BTreeMap<u64, u64>,
+    /// The end of the highest run ever held ([`MetalSpace::top`]).
+    top: u64,
     /// The gaps between the held runs, for the lowest start a range fits at
     /// ([`MetalSpace::lowest_gap`]), changed with `held` alone ([`MetalSpace::hold`],
     /// [`MetalSpace::unhold`]).
@@ -857,6 +859,7 @@ impl MetalSpace {
     pub const fn new() -> MetalSpace {
         MetalSpace {
             held: BTreeMap::new(),
+            top: BASE,
             gaps: gaps::Gaps::new(),
             device: false,
             own: BTreeSet::new(),
@@ -1076,7 +1079,31 @@ impl MetalSpace {
             self.unhold(start);
         }
         self.held.insert(start, end);
+        // Not past a wild pin's far end, which would leave no room after it.
+        if end < END / 2 {
+            self.top = self.top.max(end);
+        }
         self.gaps.made(&self.held, start);
+    }
+
+    /// vphone-linux: past every run held so far.
+    pub fn top(&self) -> u64 {
+        self.top
+    }
+
+    /// vphone-linux: places nothing below `floor` from now on, whatever is free there: after a
+    /// resume the guest pins its buffers there again, each once its task draws.
+    pub fn place_above(&mut self, floor: u64) {
+        let Some(floor) = floor.checked_next_multiple_of(SLOT) else {
+            return;
+        };
+        if (BASE..END / 2).contains(&floor) {
+            self.top = self.top.max(floor);
+            self.gaps = gaps::Gaps::from(floor);
+            for &start in self.held.keys() {
+                self.gaps.made(&self.held, start);
+            }
+        }
     }
 
     /// The run held from `start`, if any, free from now on.
@@ -1098,7 +1125,7 @@ impl MetalSpace {
     /// [`MetalSpace::lowest_gap`] by the walk itself, which the gaps answer as.
     #[cfg(test)]
     fn walked_gap(&self, span: u64) -> Option<u64> {
-        let mut at = BASE;
+        let mut at = self.gaps.base();
         for (&start, &end) in &self.held {
             if end <= at {
                 continue;
@@ -1818,6 +1845,28 @@ mod tests {
             self.hold(start, start + span);
             start
         }
+    }
+
+    /// A resumed device's plain ranges lie past every one of the device before it, and the
+    /// guest's pins still go below.
+    #[test]
+    fn plain_ranges_start_past_the_floor_and_pins_go_below() {
+        let mut before = MetalSpace::brought_up();
+        let kept = before.place(3 * PAGE).unwrap();
+        let gone = before.place(SLOT).unwrap();
+        before.release(gone);
+        let top = before.top();
+        let mut after = MetalSpace::brought_up();
+        after.place_above(top);
+        let new = after.place(PAGE).unwrap();
+        assert!(new.address() >= top);
+        assert_eq!(Some(new.address()), Some(top));
+        let pinned = after.pin(kept.address(), 3 * PAGE).unwrap();
+        after.release(pinned);
+        assert!(after.place(PAGE).unwrap().address() > top);
+        after.release(new);
+        assert_eq!(after.place(PAGE).unwrap().address(), top);
+        assert_eq!(after.lowest_gap(SLOT), after.walked_gap(SLOT));
     }
 
     /// One step of a recorded case or a probe's row, in the order its Metal made it.

@@ -542,6 +542,18 @@ impl<P: Platform> RemoteTask<P> {
         let _ = token.wait();
     }
 
+    /// The service's part of [`crate::tasks::Task::claim_objects`], blocking until it is done.
+    pub fn claim_objects(&self) {
+        let token = self.endpoint.completions().issue();
+        let reply = self.forward_reply(token.clone());
+        self.link.send(ToService::InvalidateResources {
+            resources: Vec::new(),
+            count: 0,
+            reply,
+        });
+        let _ = token.wait();
+    }
+
     /// Applies validity flags to resources.
     pub fn invalidate_resources(
         &self,

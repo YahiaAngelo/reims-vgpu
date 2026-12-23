@@ -975,7 +975,10 @@ mod tests {
         assert_eq!(*got.lock(), vec![2]);
         assert_eq!(
             lines.take(),
-            ["task 7: exec faulted: boom", "task 7: info faulted: boom"]
+            [
+                "task 7: exec faulted: boom (Platform at Boundary(\"commandBuffer\"))",
+                "task 7: info faulted: boom"
+            ]
         );
     }
 

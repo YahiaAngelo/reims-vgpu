@@ -141,7 +141,7 @@ impl<P: Platform> HostDeviceCore<P> {
     }
 
     /// Runs `f` on the device's queue over its state, waiting for it.
-    fn on_queue(&self, f: impl FnOnce(&Self, &mut QueueState<P>) + Send + 'static) {
+    pub(super) fn on_queue(&self, f: impl FnOnce(&Self, &mut QueueState<P>) + Send + 'static) {
         let Some(this) = self.block_self() else {
             return;
         };

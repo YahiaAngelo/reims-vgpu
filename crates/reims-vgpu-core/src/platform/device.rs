@@ -87,6 +87,69 @@ pub type FunctionResolver<'a, P> =
     &'a mut dyn FnMut(Hold<'_>, u64) -> RaiseResult<Option<<P as Platform>::Function>>;
 
 /// `id<MTLDevice>` (`id<MTLDeviceSPI>`).
+/// Past every GPU address and ID handed out ([`GpuDevice::placement_tops`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacementTops {
+    /// A GPU address.
+    pub address: u64,
+    /// A texture's resource ID.
+    pub texture: u64,
+    /// A sampler state's resource ID.
+    pub sampler: u64,
+}
+
+impl PlacementTops {
+    const MAGIC: [u8; 8] = *b"VPHNTOPS";
+
+    /// `state`, a suspended device's, with these after it.
+    pub fn append(self, state: &mut Vec<u8>) {
+        state.extend(Self::MAGIC);
+        for top in [self.address, self.texture, self.sampler] {
+            state.extend(top.to_le_bytes());
+        }
+    }
+
+    /// A state as [`PlacementTops::append`] left it, and what it appended, if anything.
+    pub fn split(state: &[u8]) -> (&[u8], Option<PlacementTops>) {
+        if let Some((device, tail)) = state.split_last_chunk::<32>()
+            && let ([magic, tops @ ..], []) = tail.as_chunks::<8>()
+            && *magic == Self::MAGIC
+            && let &[address, texture, sampler] = tops
+        {
+            let [address, texture, sampler] = [address, texture, sampler].map(u64::from_le_bytes);
+            return (
+                device,
+                Some(PlacementTops {
+                    address,
+                    texture,
+                    sampler,
+                }),
+            );
+        }
+        (state, None)
+    }
+}
+
+#[cfg(test)]
+mod placement_tops_tests {
+    use super::PlacementTops;
+
+    #[test]
+    fn tops_come_back_and_other_states_stay_whole() {
+        let tops = PlacementTops {
+            address: 1 << 40,
+            texture: 7,
+            sampler: 3,
+        };
+        let mut state = vec![9u8; 40];
+        assert_eq!(PlacementTops::split(&state), (&state[..], None));
+        tops.append(&mut state);
+        assert_eq!(PlacementTops::split(&state), (&[9u8; 40][..], Some(tops)));
+        assert_eq!(PlacementTops::split(&[1, 2]), (&[1u8, 2][..], None));
+    }
+}
+
+/// The GPU device.
 pub trait GpuDevice<P: Platform>: Handle {
     /// sel: allowLibrariesFromOtherPlatforms SPI
     /// Side effect only; sent once per device, where no handler is live: a raise inside it dies
@@ -285,6 +348,16 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// sel: reserveResourceIndicesForResourceType:indices:indexCount: SPI
     /// (types 0, 1 and 5). `indexCount` is `indices.len()`.
     fn reserve_resource_indices(&self, resource_type: u64, indices: &[u64]) -> RaiseResult<()>;
+    /// vphone-linux: past every GPU address, texture ID and sampler ID handed out so far, for a
+    /// suspended device's state. `None` where the platform needs none: Metal gives each task a
+    /// process of its own.
+    fn placement_tops(&self) -> Option<PlacementTops> {
+        None
+    }
+    /// vphone-linux: hands out nothing below `tops` from now on but what the guest asks for by
+    /// address or ID. After a resume the guest still holds the ones below, those of an idle
+    /// application too, whose lists nothing can read until it draws again.
+    fn place_above(&self, _tops: PlacementTops) {}
     /// C SPI `MTLPixelFormatGetInfoForDevice(device, format)`
     /// 0x38 bytes, copied out whole.
     fn pixel_format_info(&self, format: u64) -> PixelFormatInfo;

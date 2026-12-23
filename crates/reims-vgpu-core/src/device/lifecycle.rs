@@ -44,6 +44,7 @@ use crate::guest::abi::suspend_blob::{
 use crate::num::{ToUsize, Truncate};
 use crate::platform::Platform;
 use crate::platform::device::GpuDevice as _;
+use crate::platform::device::PlacementTops;
 use crate::raise::{OnFault, RaiseResult};
 use crate::rt::Hold;
 use crate::rt::held::Held;
@@ -153,6 +154,41 @@ impl<P: Platform> DeviceCore<P> {
         }
     }
 
+    /// vphone-linux: the paused device's state, as [`Device::finish_suspend`] gives it, with
+    /// nothing torn down, so the device can go on after [`Device::unpause`]: what every task's
+    /// resources hold on the host is written back to the guest's memory, which a resume elsewhere
+    /// makes them again from. `None` where the device is not paused.
+    pub fn save_state(&self) -> Option<Vec<u8>> {
+        if self.run_state.load() != RunState::Paused {
+            return None;
+        }
+        let tasks: Vec<_> = self.tasks.lock().values().cloned().collect();
+        {
+            let pool = Pool::push(self.platform.as_ref());
+            let held = Held::new();
+            for task in &tasks {
+                // A raise here has no handler: it ends the process.
+                if let Err(r) = task.flush_resources(Hold::of(&held)) {
+                    r.fatal()
+                }
+            }
+            drop(held);
+            drop(pool);
+        }
+        let state = self.state_with_tops();
+        log::info!("device saved: {} bytes of state", state.len());
+        Some(state)
+    }
+
+    /// The state, and what the platform handed out so far ([`PlacementTops`]).
+    fn state_with_tops(&self) -> Vec<u8> {
+        let mut state = self.serialize_suspend_state();
+        if let Some(tops) = self.mtl_device.placement_tops() {
+            tops.append(&mut state);
+        }
+        state
+    }
+
     /// Finishes a suspend `will_suspend` began (dies otherwise): drains and drops every child,
     /// drains the root FIFO, flushes and tears down every task, serializes the device, drops the
     /// root FIFO and pauses the guest displays. The root node, the root task, the guest displays,
@@ -207,7 +243,7 @@ impl<P: Platform> DeviceCore<P> {
             drop(walked);
             drop(tasks.drain());
         }
-        let state = self.serialize_suspend_state();
+        let state = self.state_with_tops();
         *self.stamp_memory.lock() = None;
         let (root, mapping) = {
             let mut r = self.root_fifo.lock();
@@ -337,6 +373,10 @@ impl<P: Platform> DeviceCore<P> {
             set_error(error, RESUME_ERROR_INVALID_CONTENT.cast_unsigned());
             return false;
         };
+        let (bytes, tops) = PlacementTops::split(bytes);
+        if let Some(tops) = tops {
+            self.mtl_device.place_above(tops);
+        }
         // A refusal stores its code only where the caller gave somewhere to store it.
         let blob = match SuspendState::parse(bytes) {
             Ok(blob) => blob,
@@ -593,6 +633,10 @@ impl<P: Platform> DeviceCore<P> {
                 log::warn!("resume: task {task_id} not set up: {}", e.exception());
                 hold.land(e);
             }
+        }
+        let tasks: Vec<_> = self.tasks.lock().values().cloned().collect();
+        for task in &tasks {
+            task.claim_objects();
         }
     }
 

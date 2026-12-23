@@ -191,6 +191,16 @@ impl<P: Platform> Task<P> {
         }
     }
 
+    /// vphone-linux: claims the GPU addresses and resource IDs the guest already holds for the
+    /// task's objects, after a resume. A task claims them when it first maps its object lists, at
+    /// its first command: in a process of its own, as on Apple's hosts, nothing else can have
+    /// taken them. Here every task shares one GPU device, so each must claim before any draws.
+    pub fn claim_objects(&self) {
+        if let Task::Remote(t) = self {
+            t.claim_objects();
+        }
+    }
+
     /// Applies validity flags to resources (opcode 52).
     pub fn invalidate_resources(
         &self,

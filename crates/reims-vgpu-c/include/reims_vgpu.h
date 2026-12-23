@@ -1208,6 +1208,16 @@ void rvg_device_will_suspend(RvgDevice *device);
 // `device` is NULL or a live device handle; `state` is NULL or writable.
 RvgStatus rvg_device_finish_suspend(RvgDevice *device, RvgBytes *state);
 
+// Writes the state of a device that rvg_device_pause paused, as rvg_device_finish_suspend's, and
+// ends nothing: the device goes on after rvg_device_unpause. What the GPU holds of the guest's
+// resources is in the guest's memory at the return, so a copy of that memory and this state,
+// taken before the guest runs again, resume on another device. RVG_ERR_SUSPEND where the device
+// is not paused. Free the state with rvg_bytes_free. May block and may call back.
+//
+// # Safety
+// `device` is NULL or a live device handle; `state` is NULL or writable.
+RvgStatus rvg_device_save_state(RvgDevice *device, RvgBytes *state);
+
 // Frees what rvg_device_finish_suspend wrote. `{NULL, 0}` does nothing.
 //
 // # Safety
@@ -1403,6 +1413,28 @@ uint64_t rvg_iosurface_device_mmio_read(RvgIOSurfaceDevice *device, uint64_t off
 // # Safety
 // `device` is a live IOSurface device handle.
 void rvg_iosurface_device_mmio_write(RvgIOSurfaceDevice *device, uint64_t offset, uint64_t value);
+
+// The IOSurface device's state, for a snapshot of the machine: its registers and which surfaces
+// are mapped; the surfaces themselves are in the guest's memory. Call it with the guest stopped;
+// it changes nothing. RVG_OK, with the state written through `state` (free it with
+// rvg_bytes_free), or RVG_ERR_INVALID_ARGUMENT. May block on the IOSurface device's thread.
+//
+// # Safety
+// `device` is NULL or a live IOSurface device handle; `state` is NULL or writable.
+RvgStatus rvg_iosurface_device_suspend(RvgIOSurfaceDevice *device, RvgBytes *state);
+
+// Gives the IOSurface device a state rvg_iosurface_device_suspend wrote, once the guest's memory
+// is back and before the guest runs: it maps the surfaces again. Call it before
+// rvg_device_did_resume, whose displays look surfaces up. RVG_OK, RVG_ERR_INVALID_ARGUMENT, or
+// RVG_ERR_RESUME for bytes that are not such a state, which leave the device as it was. May block
+// on the IOSurface device's thread, and may raise its interrupt.
+//
+// # Safety
+// `device` is NULL or a live IOSurface device handle; `state` is NULL or holds `state_length`
+// bytes.
+RvgStatus rvg_iosurface_device_resume(RvgIOSurfaceDevice *device,
+                                      const uint8_t *state,
+                                      size_t state_length);
 
 // Tells the device the guest wrote `dirty`, inside a range add_trace_range watches. Any thread,
 // except inside add_trace_range. NULL does nothing.

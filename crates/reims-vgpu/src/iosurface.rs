@@ -133,6 +133,18 @@ impl<P: Platform> IoSurfaceDevice<P> {
             self.inner.mmio_write(offset, value);
         });
     }
+
+    /// The device's state for a snapshot of the machine, with the guest stopped: its registers
+    /// and which surfaces are mapped. May block on the device's worker.
+    pub fn suspend_state(&self) -> Vec<u8> {
+        entry::run(|_| self.inner.suspend_state())
+    }
+
+    /// Takes a state [`Self::suspend_state`] gave, before the guest runs, and before the graphics
+    /// device resumes. False, with the device as it was, where `state` is not one.
+    pub fn resume_state(&self, state: &[u8]) -> bool {
+        entry::run(|_| self.inner.resume_state(state))
+    }
 }
 
 #[cfg(test)]

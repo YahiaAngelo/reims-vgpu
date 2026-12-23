@@ -508,6 +508,15 @@ impl<P: Platform> Device<P> {
             .ok_or(Error::Suspend)
     }
 
+    /// vphone-linux: the paused device's state, to resume another device from
+    /// ([`Device::will_resume`]), with this one kept whole: it goes on after [`Device::unpause`].
+    /// What the GPU holds of the guest's resources is in the guest's memory at the return.
+    /// `Err(Error::Suspend)` where the device is not paused.
+    pub fn save_state(&self) -> Result<Vec<u8>, Error> {
+        self.closed_entry(|_, d| d.save_state())
+            .ok_or(Error::Suspend)
+    }
+
     /// Offers the device a state [`Device::finish_suspend`] gave, before the guest runs again.
     /// `None` is no state, which the device refuses as invalid content. A refusal is
     /// [`Error::Resume`] with the device's reason, or `None` where it stored none. From this call

@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use super::{BASE, SLOT};
+use super::SLOT;
 
 /// No node.
 const NIL: usize = usize::MAX;
@@ -50,6 +50,9 @@ pub(super) struct Gaps {
     before: u64,
     /// The state the nodes' priorities are drawn from.
     seed: u32,
+    /// Where the first gap starts: [`super::BASE`], or past it after a resume
+    /// ([`super::MetalSpace::place_above`]).
+    base: u64,
 }
 
 /// A gap's room, from `at` to `next`, the next run's start, where one follows: one more than its
@@ -67,9 +70,9 @@ fn room(at: u64, next: Option<u64>) -> u64 {
 /// The start of the gap after a run that ends at `end`: the larger of [`BASE`] and `end` rounded
 /// up to [`SLOT`]; past every address where that rounding would pass the end of the 64-bit space,
 /// which no span ends past (module docs).
-fn gap_at(end: u64) -> u64 {
+fn gap_at(base: u64, end: u64) -> u64 {
     end.checked_next_multiple_of(SLOT)
-        .map_or(u64::MAX, |at| at.max(BASE))
+        .map_or(u64::MAX, |at| at.max(base))
 }
 
 impl Default for Gaps {
@@ -81,12 +84,18 @@ impl Default for Gaps {
 impl Gaps {
     /// No held run: one gap, from [`BASE`], of every byte.
     pub(super) const fn new() -> Gaps {
+        Gaps::from(super::BASE)
+    }
+
+    /// No held run, and one gap from `base`.
+    pub(super) const fn from(base: u64) -> Gaps {
         Gaps {
             nodes: Vec::new(),
             free: Vec::new(),
             root: NIL,
             before: u64::MAX,
             seed: 0x9e37_79b9,
+            base,
         }
     }
 
@@ -94,7 +103,7 @@ impl Gaps {
     /// holds them, which only a span of every byte meets.
     pub(super) fn lowest(&self, span: u64) -> Option<u64> {
         if self.before > span {
-            return Some(BASE);
+            return Some(self.base);
         }
         let at = self.first_fit(self.root, span)?;
         Some(self.node(at).at)
@@ -109,7 +118,7 @@ impl Gaps {
             .range((Bound::Excluded(start), Bound::Unbounded))
             .next())
         .map(|(&next, _)| next);
-        let at = gap_at(end);
+        let at = gap_at(self.base, end);
         self.insert(start, at, room(at, next));
         self.ends_before(held, start, Some(start));
     }
@@ -126,9 +135,15 @@ impl Gaps {
     /// below it, ends at `next`, a run's start, or runs on past every run.
     fn ends_before(&mut self, held: &BTreeMap<u64, u64>, start: u64, next: Option<u64>) {
         match held.range(..start).next_back() {
-            None => self.before = room(BASE, next),
-            Some((&prev, &end)) => self.set_room(self.root, prev, room(gap_at(end), next)),
+            None => self.before = room(self.base, next),
+            Some((&prev, &end)) => self.set_room(self.root, prev, room(gap_at(self.base, end), next)),
         }
+    }
+
+    /// Where the first gap starts.
+    #[cfg(test)]
+    pub(super) fn base(&self) -> u64 {
+        self.base
     }
 
     fn node(&self, at: usize) -> &Node {

@@ -33,6 +33,7 @@ pub mod descriptor;
 mod device;
 mod regs;
 mod ring;
+mod suspend;
 mod table;
 #[cfg(test)]
 mod testing;

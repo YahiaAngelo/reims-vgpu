@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use reims_vgpu::{IoSurfaceDevice, IoSurfaceDeviceConfig, RaiseInterrupt};
 
-use crate::device::{RvgMemoryMap, memory_map};
+use crate::device::{RvgBytes, RvgMemoryMap, memory_map};
 use crate::ffi;
 use crate::handle;
 use crate::sized::{self, HostStruct};
-use crate::status::{RVG_ERR_INVALID_ARGUMENT, RVG_OK, RvgStatus, status};
+use crate::status::{RVG_ERR_INVALID_ARGUMENT, RVG_ERR_RESUME, RVG_OK, RvgStatus, status};
 use crate::table::{RvgDestroyFn, Table, WithTable};
 use crate::{Plat, null_handle};
 
@@ -202,6 +202,65 @@ pub unsafe extern "C" fn rvg_iosurface_device_mmio_write(
         unsafe { live(device, "rvg_iosurface_device_mmio_write") }
             .device
             .mmio_write(offset, value);
+    })
+}
+
+/// The IOSurface device's state, for a snapshot of the machine: its registers and which surfaces
+/// are mapped; the surfaces themselves are in the guest's memory. Call it with the guest stopped;
+/// it changes nothing. RVG_OK, with the state written through `state` (free it with
+/// rvg_bytes_free), or RVG_ERR_INVALID_ARGUMENT. May block on the IOSurface device's thread.
+///
+/// # Safety
+/// `device` is NULL or a live IOSurface device handle; `state` is NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_iosurface_device_suspend(
+    device: *mut RvgIOSurfaceDevice,
+    state: *mut RvgBytes,
+) -> RvgStatus {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            return RVG_ERR_INVALID_ARGUMENT;
+        };
+        if state.is_null() {
+            return RVG_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: checked non-NULL; the caller's contract.
+        unsafe { state.write(RvgBytes::of(d.device.suspend_state())) };
+        RVG_OK
+    })
+}
+
+/// Gives the IOSurface device a state rvg_iosurface_device_suspend wrote, once the guest's memory
+/// is back and before the guest runs: it maps the surfaces again. Call it before
+/// rvg_device_did_resume, whose displays look surfaces up. RVG_OK, RVG_ERR_INVALID_ARGUMENT, or
+/// RVG_ERR_RESUME for bytes that are not such a state, which leave the device as it was. May block
+/// on the IOSurface device's thread, and may raise its interrupt.
+///
+/// # Safety
+/// `device` is NULL or a live IOSurface device handle; `state` is NULL or holds `state_length`
+/// bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_iosurface_device_resume(
+    device: *mut RvgIOSurfaceDevice,
+    state: *const u8,
+    state_length: usize,
+) -> RvgStatus {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            return RVG_ERR_INVALID_ARGUMENT;
+        };
+        if state.is_null() {
+            return RVG_ERR_INVALID_ARGUMENT;
+        }
+        // SAFETY: checked non-NULL; the caller's contract.
+        let state = unsafe { std::slice::from_raw_parts(state, state_length) };
+        if d.device.resume_state(state) {
+            RVG_OK
+        } else {
+            RVG_ERR_RESUME
+        }
     })
 }
 
