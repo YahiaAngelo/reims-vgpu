@@ -211,6 +211,16 @@ impl<P: Platform> ResourceManager<P> {
         hold: Hold<'_>,
         reference: u32,
     ) -> RaiseResult<Result<Option<K::Obj>, String>> {
+        self.get_object_if::<K>(hold, reference, |_| true)
+    }
+
+    /// As [`Self::get_object`], but an entry of a type that `wanted` refuses makes nothing.
+    pub fn get_object_if<K: ManagedKind<P>>(
+        &self,
+        hold: Hold<'_>,
+        reference: u32,
+        wanted: impl FnOnce(u8) -> bool,
+    ) -> RaiseResult<Result<Option<K::Obj>, String>> {
         // Reference 0 is Ok(nil) for every kind, and flows on.
         if reference == 0 {
             return Ok(Ok(None));
@@ -218,7 +228,7 @@ impl<P: Platform> ResourceManager<P> {
         if let Some(object) = self.probe::<K>(reference) {
             return Ok(Ok(Some(object)));
         }
-        self.new_object::<K>(hold, reference)
+        self.new_object_if::<K>(hold, reference, wanted)
     }
 
     /// The cached object for `reference`, never made: `None` when nothing is cached, and
@@ -300,6 +310,15 @@ impl<P: Platform> ResourceManager<P> {
         hold: Hold<'_>,
         reference: u32,
     ) -> RaiseResult<Result<Option<K::Obj>, String>> {
+        self.new_object_if::<K>(hold, reference, |_| true)
+    }
+
+    fn new_object_if<K: ManagedKind<P>>(
+        &self,
+        hold: Hold<'_>,
+        reference: u32,
+        wanted: impl FnOnce(u8) -> bool,
+    ) -> RaiseResult<Result<Option<K::Obj>, String>> {
         let _creation = self.creation.lock();
         if let Some(object) = self.probe::<K>(reference) {
             return Ok(Ok(Some(object)));
@@ -310,6 +329,9 @@ impl<P: Platform> ResourceManager<P> {
         };
         if entry.object_type() == 0 {
             return Ok(Err(format!("object {reference} has an empty entry")));
+        }
+        if !wanted(entry.object_type()) {
+            return Ok(Err(format!("object {reference} is of another type now")));
         }
         let offset = entry.offset;
         let Some(cursor) = self.new_memory_cursor(hold, offset, u64::from(entry.length()))? else {

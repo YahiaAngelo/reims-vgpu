@@ -57,6 +57,14 @@ pub struct Fx {
     pub task_dyn: Arc<dyn ResourceHost<P>>,
 }
 
+fn write_entry(region: &RawRegion, index: u64, object_type: u8, len: u32, offset: u64) {
+    let e = ObjectEntry {
+        type_and_length: u32::from(object_type) | (len << 8),
+        offset,
+    };
+    assert!(region.write(OL + 12 * index, e.as_bytes()));
+}
+
 impl Fx {
     /// A memory-map object list of `entries` (`(type, length, offset)`), mapped.
     pub fn new(entries: &[(u8, u32, u64)], placement: Placement) -> Fx {
@@ -77,11 +85,7 @@ impl Fx {
             crate::guest::records::GuestPages::HOST,
         );
         for (i, (t, len, off)) in entries.iter().enumerate() {
-            let e = ObjectEntry {
-                type_and_length: u32::from(*t) | (len << 8),
-                offset: *off,
-            };
-            assert!(region.write(OL + 12 * i as u64, e.as_bytes()));
+            write_entry(&region, i as u64, *t, *len, *off);
         }
         let ol_len = (entries.len() * 12) as u32;
         let pl_len = (entries.len() * 16) as u32;
@@ -191,6 +195,10 @@ impl Fx {
             self.region.read_u64(at).unwrap(),
             self.region.read_u64(at + 8).unwrap(),
         )
+    }
+
+    pub fn set_entry(&self, reference: u32, object_type: u8, len: u32, off: u64) {
+        write_entry(&self.region, u64::from(reference), object_type, len, off);
     }
 
     pub fn set_placement(&self, reference: u32, field0: u64, id: u64) {
