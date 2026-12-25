@@ -78,8 +78,11 @@ impl<P: Platform> ResourceManager<P> {
                 index = index.wrapping_add(1);
             }
             for reference in discards {
+                // vphone-linux: after a resume the guest runs during the walk, and may have put
+                // something else at the reference since.
+                let pinned = |object_type| matches!(object_type, 1 | 13);
                 // A lookup error is ignored; a raise leaves
-                if let Ok(resource) = self.get_object::<Resources>(hold, reference)? {
+                if let Ok(resource) = self.get_object_if::<Resources>(hold, reference, pinned)? {
                     resource.as_deref().map_or(Ok(()), |r| r.discard())?;
                 }
             }
@@ -143,6 +146,7 @@ mod tests {
     use crate::resources::texture::views::SerializerTextureResource;
     use crate::testkit::calllog::Arg;
     use crate::testkit::capture::catch_death;
+    use crate::testkit::script::HeldCall;
     use crate::testkit::{Step, kind};
     use zerocopy::IntoBytes;
 
@@ -276,6 +280,29 @@ mod tests {
         fx.next_cursor(0, 0x10);
         assert_eq!(fx.m.reserve_objects(), Ok(Ok(())));
         assert!(fx.m.get_existing_object::<Resources>(0).is_some());
+    }
+
+    /// The guest runs meanwhile, and may put a texture where the walk saw a buffer; the slot then
+    /// still holds the buffer's address, which is no texture's index.
+    #[test]
+    fn a_pinned_buffer_that_became_a_texture_is_left_alone() {
+        let fx = Fx::new(
+            &[(0, 0, 0), (1, 0x10, REC), (1, 0x10, REC + 0x10)],
+            Placement::Mapped,
+        );
+        fx.set_placement(1, 0x10_0000, 0);
+        fx.set_placement(2, 0x20_0000, 0);
+        let held = HeldCall::new();
+        fx.platform
+            .script()
+            .push("cursor_from_virtual_offset", Step::Hold(held.clone()));
+        let m = fx.m.clone();
+        let walk = std::thread::spawn(move || m.reserve_objects().is_ok());
+        assert!(held.reached(std::time::Duration::from_secs(10)));
+        fx.set_entry(2, 8, 0x10, REC + 0x10);
+        held.open();
+        assert!(walk.join().unwrap());
+        assert_eq!(fx.log().calls_to("cursor_from_virtual_offset").len(), 1);
     }
 
     /// A normal exit reserves; a raise (here the resource's discard) reserves nothing.
